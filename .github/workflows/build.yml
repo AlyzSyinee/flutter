@@ -1,1 +1,59 @@
-
+name: ALYZ Flutter APK Build
+run-name: ALYZ BUILD ${{ inputs.build_id }}
+on:
+  workflow_dispatch:
+    inputs:
+      build_id:
+        description: Build identifier
+        required: true
+        type: string
+      zip_path:
+        description: ZIP path in repository
+        required: true
+        type: string
+permissions:
+  contents: read
+  actions: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout runner and uploaded source
+        uses: actions/checkout@v4
+      - name: Extract Flutter project
+        run: |
+          mkdir -p source
+          unzip -q "${{ inputs.zip_path }}" -d source
+          PUBSPEC="$(find source -name pubspec.yaml -print -quit)"
+          if [ -z "$PUBSPEC" ]; then echo "pubspec.yaml tidak ditemukan"; exit 1; fi
+          ROOT="$(dirname "$PUBSPEC")"
+          echo "PROJECT_ROOT=$ROOT" >> "$GITHUB_ENV"
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+      - name: Install dependencies
+        working-directory: ${{ env.PROJECT_ROOT }}
+        run: flutter pub get
+      - name: Analyze source
+        working-directory: ${{ env.PROJECT_ROOT }}
+        continue-on-error: true
+        run: flutter analyze
+      - name: Build release APK
+        working-directory: ${{ env.PROJECT_ROOT }}
+        run: flutter build apk --release
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: alyz-${{ inputs.build_id }}-apk
+          path: ${{ env.PROJECT_ROOT }}/build/app/outputs/flutter-apk/app-release.apk
+          retention-days: 7
+      - name: Clean uploaded source
+        if: always()
+        run: rm -f "${{ inputs.zip_path }}"
