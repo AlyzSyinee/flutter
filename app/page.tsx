@@ -7,21 +7,40 @@ export default function Home(){
  const [file,setFile]=useState<File|null>(null),[key,setKey]=useState(''),[state,setState]=useState<BuildState|null>(null),[busy,setBusy]=useState(false);
  const timer=useRef<ReturnType<typeof setInterval>|null>(null);
  useEffect(()=>()=>{if(timer.current)clearInterval(timer.current)},[]);
+
  async function start(){
   if(!file){alert('Pilih file ZIP terlebih dahulu.');return}
+  if(file.size>90*1024*1024){alert('Ukuran ZIP maksimal 90 MB.');return}
   setBusy(true);setState(null);
   try{
-   const form=new FormData();form.append('file',file);form.append('accessKey',key);
-   const up=await fetch('/api/build',{method:'POST',body:form});
-   const data=await up.json();if(!up.ok)throw new Error(data.error||'Build gagal dimulai');
-   setState(data);
+   const buildId=crypto.randomUUID().slice(0,8);
+   const chunkSize=2*1024*1024;
+   const total=Math.ceil(file.size/chunkSize);
+   for(let index=0;index<total;index++){
+    const blob=file.slice(index*chunkSize,Math.min(file.size,(index+1)*chunkSize));
+    const bytes=new Uint8Array(await blob.arrayBuffer());
+    let binary='';
+    for(let i=0;i<bytes.length;i+=0x8000)binary+=String.fromCharCode(...bytes.subarray(i,i+0x8000));
+    const chunkBase64=btoa(binary);
+    const response=await fetch('/api/build',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:'chunk',buildId,index,total,chunkBase64})});
+    const raw=await response.text();let result:any;
+    try{result=raw?JSON.parse(raw):{};}catch{throw new Error(`Upload chunk ${index+1}/${total}: server returned non-JSON (HTTP ${response.status}): ${raw.slice(0,250)}`);}
+    if(!response.ok)throw new Error(result.error||`Upload chunk ${index+1} gagal (HTTP ${response.status}).`);
+    setState({buildId,status:`uploading ${index+1}/${total}`,logs:`Mengunggah bagian ${index+1} dari ${total}...`});
+   }
+   const response=await fetch('/api/build',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:'start',buildId,total})});
+   const raw=await response.text();let result:any;
+   try{result=raw?JSON.parse(raw):{};}catch{throw new Error(`Start build: server returned non-JSON (HTTP ${response.status}): ${raw.slice(0,250)}`);}
+   if(!response.ok)throw new Error(result.error||`Gagal memulai build (HTTP ${response.status}).`);
+   setState(result);
    if(timer.current)clearInterval(timer.current);
    timer.current=setInterval(async()=>{
-    try{const r=await fetch('/api/build?buildId='+encodeURIComponent(data.buildId));const d=await r.json();setState(d);if(['completed','failure','cancelled','timed_out','action_required'].includes(d.status)){if(timer.current)clearInterval(timer.current);setBusy(false)}}
-    catch{}
+    try{const r=await fetch('/api/build?buildId='+encodeURIComponent(buildId));const rawStatus=await r.text();let d:any;try{d=JSON.parse(rawStatus)}catch{throw new Error(`Status API bukan JSON: ${rawStatus.slice(0,200)}`)};if(!r.ok)throw new Error(d.error||'Gagal mengambil status');setState(d);if(['completed','failure','cancelled','timed_out','action_required'].includes(d.status)){if(timer.current)clearInterval(timer.current);setBusy(false)}}
+    catch(e){setState(prev=>prev?{...prev,logs:(prev.logs||'')+'\\n'+(e instanceof Error?e.message:'Status error')}:prev)}
    },5000);
   }catch(e){setState({buildId:'',status:'error',error:e instanceof Error?e.message:'Terjadi kesalahan'});setBusy(false)}
  }
+
  return <main>
   <header className="top"><div className="brand">ALYZ<span style={{color:'#829d00'}}>.</span>BUILD</div><div className="pill">FLUTTER APK BUILDER</div></header>
   <h1>SHIP YOUR<br/>NEXT BUILD.</h1><p className="sub">Upload project Flutter kamu. GitHub Actions akan mengompilasi APK dan menampilkan log build langsung di sini.</p>
