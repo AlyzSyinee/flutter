@@ -33,6 +33,10 @@ function validBuildId(value: string) {
 
 export async function POST(req: NextRequest) {
   try {
+    const contentType = req.headers.get('content-type') || '';
+    if (!contentType.toLowerCase().includes('application/json')) {
+      return NextResponse.json({ error: `Frontend/API belum satu versi. Endpoint ini menerima application/json, tetapi menerima: ${contentType || 'tanpa Content-Type'}. Deploy ulang seluruh project dari ZIP versi JSON CHUNK V2.` }, { status: 415 });
+    }
     const headers = ghHeaders();
     const body = await req.json();
     const action = body.action;
