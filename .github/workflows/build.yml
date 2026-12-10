@@ -68,38 +68,98 @@ jobs:
         run: |
           set -euo pipefail
           PUBSPEC="$(find source/project -name pubspec.yaml -type f -print -quit)"
+
           if [ -z "$PUBSPEC" ]; then
             echo "::error::pubspec.yaml not found"
             exit 1
           fi
+
           echo "dir=$(dirname "$PUBSPEC")" >> "$GITHUB_OUTPUT"
 
-      - name: Upgrade Gradle Wrapper
+      - name: Upgrade Gradle and Android Gradle Plugin
         working-directory: ${{ steps.project.outputs.dir }}
         shell: bash
         run: |
           set -euo pipefail
-          WRAPPER="android/gradle/wrapper/gradle-wrapper.properties"
-          if [ ! -f "$WRAPPER" ]; then
-            echo "::error::Gradle wrapper not found"
-            exit 1
-          fi
 
           python3 - <<'PY'
           from pathlib import Path
           import re
 
-          p = Path("android/gradle/wrapper/gradle-wrapper.properties")
-          s = p.read_text()
+          # Gradle Wrapper
+          wrapper = Path("android/gradle/wrapper/gradle-wrapper.properties")
+
+          if not wrapper.exists():
+              raise SystemExit("Gradle wrapper not found")
+
+          s = wrapper.read_text()
           url = "https\\://services.gradle.org/distributions/gradle-9.3.1-all.zip"
 
-          if re.search(r"(?m)^distributionUrl=", s):
-              s = re.sub(r"(?m)^distributionUrl=.*$", "distributionUrl=" + url, s)
-          else:
+          s, count = re.subn(
+              r"(?m)^distributionUrl=.*$",
+              "distributionUrl=" + url,
+              s
+          )
+
+          if count == 0:
               s += "\ndistributionUrl=" + url + "\n"
 
-          p.write_text(s)
-          print("Gradle Wrapper updated to 9.3.1")
+          wrapper.write_text(s)
+
+          # Android Gradle Plugin
+          found = False
+
+          for p in [
+              Path("android/settings.gradle"),
+              Path("android/settings.gradle.kts")
+          ]:
+              if not p.exists():
+                  continue
+
+              s = p.read_text()
+
+              patterns = [
+                  (
+                      r'(["\']com\.android\.application["\']\s*version\s*["\'])[^"\']+(["\'])',
+                      r'\g<1>9.1.1\g<2>'
+                  ),
+                  (
+                      r'(id\s*\(\s*"com\.android\.application"\s*\)\s*version\s*")([^"]+)(")',
+                      r'\g<1>9.1.1\g<3>'
+                  )
+              ]
+
+              for pattern, replacement in patterns:
+                  s, count = re.subn(pattern, replacement, s)
+
+                  if count:
+                      found = True
+
+              p.write_text(s)
+
+          # Legacy Android Gradle Plugin declaration
+          legacy = Path("android/build.gradle")
+
+          if legacy.exists():
+              s = legacy.read_text()
+
+              s, count = re.subn(
+                  r'(com\.android\.tools\.build:gradle:)[0-9.]+',
+                  r'\g<1>9.1.1',
+                  s
+              )
+
+              if count:
+                  legacy.write_text(s)
+                  found = True
+
+          if not found:
+              raise SystemExit(
+                  "Could not find Android Gradle Plugin version"
+              )
+
+          print("Gradle Wrapper: 9.3.1")
+          print("Android Gradle Plugin: 9.1.1")
           PY
 
       - name: Flutter Pub Get
