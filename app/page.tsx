@@ -42,7 +42,7 @@ export default function Home(){
  }
 
  return <main>
-  <header className="top"><div className="brand">ALYZ<span style={{color:'#829d00'}}>.</span>BUILD</div><div className="pill">FLUTTER APK BUILDER · JSON CHUNK V2</div></header>
+  <header className="top"><div className="brand">ALYZ<span style={{color:'#829d00'}}>.</span>BUILD</div><div className="pill">BUILD APK</div></header>
   <h1>SHIP YOUR<br/>NEXT BUILD.</h1><p className="sub">Upload project Flutter kamu. GitHub Actions akan mengompilasi APK dan menampilkan log build langsung di sini.</p>
   <section className="panel">
    <div className="row"><UploadCloud size={22}/><strong>PROJECT SOURCE</strong></div>
