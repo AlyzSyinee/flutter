@@ -39,8 +39,13 @@ jobs:
       - name: Setup Flutter
         uses: subosito/flutter-action@v2
         with:
-          channel: stable
+          flutter-version: '3.35.7'
           cache: true
+
+      - name: Show Versions
+        run: |
+          flutter --version
+          java -version
 
       - name: Reassemble ZIP
         shell: bash
@@ -62,7 +67,7 @@ jobs:
           mkdir -p source/project
           unzip -q source/upload.zip -d source/project
 
-      - name: Locate Flutter project
+      - name: Locate Flutter Project
         id: project
         shell: bash
         run: |
@@ -76,90 +81,44 @@ jobs:
 
           echo "dir=$(dirname "$PUBSPEC")" >> "$GITHUB_OUTPUT"
 
-      - name: Upgrade Gradle and Android Gradle Plugin
+      - name: Restore Original Gradle Configuration
         working-directory: ${{ steps.project.outputs.dir }}
         shell: bash
         run: |
           set -euo pipefail
-
           python3 - <<'PY'
           from pathlib import Path
           import re
 
-          # Gradle Wrapper
           wrapper = Path("android/gradle/wrapper/gradle-wrapper.properties")
-
-          if not wrapper.exists():
-              raise SystemExit("Gradle wrapper not found")
-
-          s = wrapper.read_text()
-          url = "https\\://services.gradle.org/distributions/gradle-9.3.1-all.zip"
-
-          s, count = re.subn(
-              r"(?m)^distributionUrl=.*$",
-              "distributionUrl=" + url,
-              s
-          )
-
-          if count == 0:
-              s += "\ndistributionUrl=" + url + "\n"
-
-          wrapper.write_text(s)
-
-          # Android Gradle Plugin
-          found = False
+          if wrapper.exists():
+              s = wrapper.read_text()
+              s = re.sub(
+                  r"(?m)^distributionUrl=.*$",
+                  "distributionUrl=https\\://services.gradle.org/distributions/gradle-8.12-all.zip",
+                  s
+              )
+              wrapper.write_text(s)
 
           for p in [
               Path("android/settings.gradle"),
               Path("android/settings.gradle.kts")
           ]:
-              if not p.exists():
-                  continue
-
-              s = p.read_text()
-
-              patterns = [
-                  (
-                      r'(["\']com\.android\.application["\']\s*version\s*["\'])[^"\']+(["\'])',
-                      r'\g<1>9.1.1\g<2>'
-                  ),
-                  (
-                      r'(id\s*\(\s*"com\.android\.application"\s*\)\s*version\s*")([^"]+)(")',
-                      r'\g<1>9.1.1\g<3>'
+              if p.exists():
+                  s = p.read_text()
+                  s = re.sub(
+                      r'(["\']com\.android\.application["\']\s*version\s*["\'])9\.1\.1(["\'])',
+                      r'\g<1>8.9.1\g<2>',
+                      s
                   )
-              ]
+                  s = re.sub(
+                      r'(id\s*\(\s*"com\.android\.application"\s*\)\s*version\s*")9\.1\.1(")',
+                      r'\g<1>8.9.1\g<2>',
+                      s
+                  )
+                  p.write_text(s)
 
-              for pattern, replacement in patterns:
-                  s, count = re.subn(pattern, replacement, s)
-
-                  if count:
-                      found = True
-
-              p.write_text(s)
-
-          # Legacy Android Gradle Plugin declaration
-          legacy = Path("android/build.gradle")
-
-          if legacy.exists():
-              s = legacy.read_text()
-
-              s, count = re.subn(
-                  r'(com\.android\.tools\.build:gradle:)[0-9.]+',
-                  r'\g<1>9.1.1',
-                  s
-              )
-
-              if count:
-                  legacy.write_text(s)
-                  found = True
-
-          if not found:
-              raise SystemExit(
-                  "Could not find Android Gradle Plugin version"
-              )
-
-          print("Gradle Wrapper: 9.3.1")
-          print("Android Gradle Plugin: 9.1.1")
+          print("Using Gradle 8.12 and AGP 8.9.1 where declared.")
           PY
 
       - name: Flutter Pub Get
