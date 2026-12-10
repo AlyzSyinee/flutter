@@ -7,8 +7,12 @@ on:
         description: Build identifier
         required: true
         type: string
-      zip_path:
-        description: ZIP path in repository
+      upload_dir:
+        description: Directory containing uploaded ZIP chunks
+        required: true
+        type: string
+      total_chunks:
+        description: Number of uploaded chunks
         required: true
         type: string
 permissions:
@@ -18,13 +22,28 @@ jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout runner and uploaded source
-        uses: actions/checkout@v4
-      - name: Extract Flutter project
+      - name: Checkout runner and uploaded chunks
+      - name: Print received build inputs
         run: |
+          echo "Build ID: ${{ inputs.build_id }}"
+          echo "Upload directory: ${{ inputs.upload_dir }}"
+          echo "Total chunks: ${{ inputs.total_chunks }}"
+        uses: actions/checkout@v4
+      - name: Reassemble uploaded ZIP
+        env:
+          UPLOAD_DIR: ${{ inputs.upload_dir }}
+          TOTAL_CHUNKS: ${{ inputs.total_chunks }}
+        run: |
+          set -euo pipefail
           mkdir -p source
-          unzip -q "${{ inputs.zip_path }}" -d source
-          PUBSPEC="$(find source -name pubspec.yaml -print -quit)"
+          : > source/project.zip
+          for ((i=0; i<TOTAL_CHUNKS; i++)); do
+            part=$(printf "%s/part-%04d.bin" "$UPLOAD_DIR" "$i")
+            test -f "$part" || { echo "Chunk tidak ditemukan: $part"; exit 1; }
+            cat "$part" >> source/project.zip
+          done
+          unzip -q source/project.zip -d source/project
+          PUBSPEC="$(find source/project -name pubspec.yaml -print -quit)"
           if [ -z "$PUBSPEC" ]; then echo "pubspec.yaml tidak ditemukan"; exit 1; fi
           ROOT="$(dirname "$PUBSPEC")"
           echo "PROJECT_ROOT=$ROOT" >> "$GITHUB_ENV"
@@ -54,6 +73,3 @@ jobs:
           name: alyz-${{ inputs.build_id }}-apk
           path: ${{ env.PROJECT_ROOT }}/build/app/outputs/flutter-apk/app-release.apk
           retention-days: 7
-      - name: Clean uploaded source
-        if: always()
-        run: rm -f "${{ inputs.zip_path }}"
