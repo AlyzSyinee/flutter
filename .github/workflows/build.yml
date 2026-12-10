@@ -1,5 +1,6 @@
 name: ALYZ Flutter APK Build
 run-name: ALYZ BUILD ${{ inputs.build_id }}
+
 on:
   workflow_dispatch:
     inputs:
@@ -15,20 +16,24 @@ on:
         description: Number of uploaded chunks
         required: true
         type: string
+
 permissions:
   contents: read
   actions: read
+
 jobs:
   build:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout runner and uploaded chunks
+        uses: actions/checkout@v4
+
       - name: Print received build inputs
         run: |
           echo "Build ID: ${{ inputs.build_id }}"
           echo "Upload directory: ${{ inputs.upload_dir }}"
           echo "Total chunks: ${{ inputs.total_chunks }}"
-        uses: actions/checkout@v4
+
       - name: Reassemble uploaded ZIP
         env:
           UPLOAD_DIR: ${{ inputs.upload_dir }}
@@ -47,26 +52,32 @@ jobs:
           if [ -z "$PUBSPEC" ]; then echo "pubspec.yaml tidak ditemukan"; exit 1; fi
           ROOT="$(dirname "$PUBSPEC")"
           echo "PROJECT_ROOT=$ROOT" >> "$GITHUB_ENV"
+
       - name: Set up Java
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
+
       - name: Set up Flutter
         uses: subosito/flutter-action@v2
         with:
           channel: stable
           cache: true
+
       - name: Install dependencies
         working-directory: ${{ env.PROJECT_ROOT }}
         run: flutter pub get
+
       - name: Analyze source
         working-directory: ${{ env.PROJECT_ROOT }}
         continue-on-error: true
         run: flutter analyze
+
       - name: Build release APK
         working-directory: ${{ env.PROJECT_ROOT }}
         run: flutter build apk --release
+
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
