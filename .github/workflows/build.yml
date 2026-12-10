@@ -1,3 +1,4 @@
+
 name: ALYZ Flutter APK Build
 run-name: ALYZ BUILD ${{ inputs.build_id }}
 
@@ -5,82 +6,114 @@ on:
   workflow_dispatch:
     inputs:
       build_id:
-        description: Build identifier
+        description: Build ID
         required: true
         type: string
       upload_dir:
-        description: Directory containing uploaded ZIP chunks
+        description: Upload directory
         required: true
         type: string
       total_chunks:
-        description: Number of uploaded chunks
+        description: Total chunks
         required: true
         type: string
 
 permissions:
   contents: read
-  actions: read
 
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 60
+
     steps:
-      - name: Checkout runner and uploaded chunks
+      - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Print received build inputs
-        run: |
-          echo "Build ID: ${{ inputs.build_id }}"
-          echo "Upload directory: ${{ inputs.upload_dir }}"
-          echo "Total chunks: ${{ inputs.total_chunks }}"
+      - name: Setup Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
 
-      - name: Reassemble uploaded ZIP
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Reassemble ZIP
+        shell: bash
         env:
           UPLOAD_DIR: ${{ inputs.upload_dir }}
           TOTAL_CHUNKS: ${{ inputs.total_chunks }}
         run: |
           set -euo pipefail
           mkdir -p source
-          : > source/project.zip
+          : > source/upload.zip
+
           for ((i=0; i<TOTAL_CHUNKS; i++)); do
-            part=$(printf "%s/part-%04d.bin" "$UPLOAD_DIR" "$i")
-            test -f "$part" || { echo "Chunk tidak ditemukan: $part"; exit 1; }
-            cat "$part" >> source/project.zip
+            printf -v part 'part-%04d.bin' "$i"
+            test -f "$UPLOAD_DIR/$part"
+            cat "$UPLOAD_DIR/$part" >> source/upload.zip
           done
-          unzip -q source/project.zip -d source/project
-          PUBSPEC="$(find source/project -name pubspec.yaml -print -quit)"
-          if [ -z "$PUBSPEC" ]; then echo "pubspec.yaml tidak ditemukan"; exit 1; fi
-          ROOT="$(dirname "$PUBSPEC")"
-          echo "PROJECT_ROOT=$ROOT" >> "$GITHUB_ENV"
 
-      - name: Set up Java
-        uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: '17'
+          unzip -tq source/upload.zip
+          mkdir -p source/project
+          unzip -q source/upload.zip -d source/project
 
-      - name: Set up Flutter
-        uses: subosito/flutter-action@v2
-        with:
-          channel: stable
-          cache: true
+      - name: Locate Flutter project
+        id: project
+        shell: bash
+        run: |
+          set -euo pipefail
+          PUBSPEC="$(find source/project -name pubspec.yaml -type f -print -quit)"
+          if [ -z "$PUBSPEC" ]; then
+            echo "::error::pubspec.yaml not found"
+            exit 1
+          fi
+          echo "dir=$(dirname "$PUBSPEC")" >> "$GITHUB_OUTPUT"
 
-      - name: Install dependencies
-        working-directory: ${{ env.PROJECT_ROOT }}
+      - name: Upgrade Gradle Wrapper
+        working-directory: ${{ steps.project.outputs.dir }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          WRAPPER="android/gradle/wrapper/gradle-wrapper.properties"
+          if [ ! -f "$WRAPPER" ]; then
+            echo "::error::Gradle wrapper not found"
+            exit 1
+          fi
+
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+
+          p = Path("android/gradle/wrapper/gradle-wrapper.properties")
+          s = p.read_text()
+          url = "https\\://services.gradle.org/distributions/gradle-9.3.1-all.zip"
+
+          if re.search(r"(?m)^distributionUrl=", s):
+              s = re.sub(r"(?m)^distributionUrl=.*$", "distributionUrl=" + url, s)
+          else:
+              s += "\ndistributionUrl=" + url + "\n"
+
+          p.write_text(s)
+          print("Gradle Wrapper updated to 9.3.1")
+          PY
+
+      - name: Flutter Pub Get
+        working-directory: ${{ steps.project.outputs.dir }}
         run: flutter pub get
 
-      - name: Analyze source
-        working-directory: ${{ env.PROJECT_ROOT }}
-        continue-on-error: true
-        run: flutter analyze
-
-      - name: Build release APK
-        working-directory: ${{ env.PROJECT_ROOT }}
+      - name: Build APK
+        working-directory: ${{ steps.project.outputs.dir }}
         run: flutter build apk --release
 
-      - name: Upload APK artifact
+      - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
           name: alyz-${{ inputs.build_id }}-apk
-          path: ${{ env.PROJECT_ROOT }}/build/app/outputs/flutter-apk/app-release.apk
+          path: ${{ steps.project.outputs.dir }}/build/app/outputs/flutter-apk/app-release.apk
+          if-no-files-found: error
           retention-days: 7
