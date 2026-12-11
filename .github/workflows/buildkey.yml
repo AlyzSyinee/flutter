@@ -1,0 +1,184 @@
+
+name: ALYZ Flutter APK Build + Creator Key
+run-name: ALYZ BUILD + KEY ${{ inputs.build_id }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_id:
+        description: Build ID
+        required: true
+        type: string
+      upload_dir:
+        description: Upload directory
+        required: true
+        type: string
+      total_chunks:
+        description: Total chunks
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.35.7'
+          cache: true
+
+      - name: Show Versions
+        run: |
+          flutter --version
+          java -version
+
+      - name: Reassemble ZIP
+        shell: bash
+        env:
+          UPLOAD_DIR: ${{ inputs.upload_dir }}
+          TOTAL_CHUNKS: ${{ inputs.total_chunks }}
+        run: |
+          set -euo pipefail
+          mkdir -p source
+          : > source/upload.zip
+
+          for ((i=0; i<TOTAL_CHUNKS; i++)); do
+            printf -v part 'part-%04d.bin' "$i"
+            test -f "$UPLOAD_DIR/$part"
+            cat "$UPLOAD_DIR/$part" >> source/upload.zip
+          done
+
+          unzip -tq source/upload.zip
+          mkdir -p source/project
+          unzip -q source/upload.zip -d source/project
+
+      - name: Locate Flutter Project
+        id: project
+        shell: bash
+        run: |
+          set -euo pipefail
+          PUBSPEC="$(find source/project -name pubspec.yaml -type f -print -quit)"
+
+          if [ -z "$PUBSPEC" ]; then
+            echo "::error::pubspec.yaml not found"
+            exit 1
+          fi
+
+          echo "dir=$(dirname "$PUBSPEC")" >> "$GITHUB_OUTPUT"
+
+      - name: Restore Original Gradle Configuration
+        working-directory: ${{ steps.project.outputs.dir }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+
+          wrapper = Path("android/gradle/wrapper/gradle-wrapper.properties")
+          if wrapper.exists():
+              s = wrapper.read_text()
+              s = re.sub(
+                  r"(?m)^distributionUrl=.*$",
+                  "distributionUrl=https\\://services.gradle.org/distributions/gradle-8.12-all.zip",
+                  s
+              )
+              wrapper.write_text(s)
+
+          for p in [
+              Path("android/settings.gradle"),
+              Path("android/settings.gradle.kts")
+          ]:
+              if p.exists():
+                  s = p.read_text()
+                  s = re.sub(
+                      r'(["\']com\.android\.application["\']\s*version\s*["\'])9\.1\.1(["\'])',
+                      r'\g<1>8.9.1\g<2>',
+                      s
+                  )
+                  s = re.sub(
+                      r'(id\s*\(\s*"com\.android\.application"\s*\)\s*version\s*")9\.1\.1(")',
+                      r'\g<1>8.9.1\g<2>',
+                      s
+                  )
+                  p.write_text(s)
+
+          print("Using Gradle 8.12 and AGP 8.9.1 where declared.")
+          PY
+
+      - name: Flutter Pub Get
+        working-directory: ${{ steps.project.outputs.dir }}
+        run: flutter pub get
+
+      - name: Build APK
+        working-directory: ${{ steps.project.outputs.dir }}
+        run: flutter build apk --release
+
+      - name: Bootstrap Creator account in Firebase
+        env:
+          FIREBASE_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
+          CREATOR_PASSWORD: ${{ secrets.CREATOR_PASSWORD }}
+          CREATOR_USERNAME: Alyz
+        run: |
+          set -euo pipefail
+          test -n "$FIREBASE_SERVICE_ACCOUNT" || { echo "::error::FIREBASE_SERVICE_ACCOUNT secret is missing"; exit 1; }
+          test -n "$CREATOR_PASSWORD" || { echo "::error::CREATOR_PASSWORD secret is missing"; exit 1; }
+          mkdir -p /tmp/firebase-bootstrap
+          cd /tmp/firebase-bootstrap
+          npm init -y >/dev/null 2>&1
+          npm install firebase-admin --no-audit --no-fund
+          cat > bootstrap.cjs <<'NODE'
+          const admin = require('firebase-admin');
+          const serviceAccount = JSON.parse(process.env.FIREBASE_SERVICE_ACCOUNT);
+          admin.initializeApp({
+            credential: admin.credential.cert(serviceAccount),
+            databaseURL: 'https://alyzchat-default-rtdb.firebaseio.com'
+          });
+          (async () => {
+            const username = process.env.CREATOR_USERNAME || 'Alyz';
+            const email = `${username.toLowerCase()}@alyzsonic.app`;
+            const password = process.env.CREATOR_PASSWORD;
+            const auth = admin.auth();
+            let user;
+            try {
+              user = await auth.getUserByEmail(email);
+              user = await auth.updateUser(user.uid, { password, displayName: username, disabled: false });
+            } catch (e) {
+              if (e.code !== 'auth/user-not-found') throw e;
+              user = await auth.createUser({ email, password, displayName: username, emailVerified: true });
+            }
+            await auth.setCustomUserClaims(user.uid, { creator: true, role: 'CREATOR' });
+            const db = admin.database();
+            await db.ref(`users/${user.uid}`).update({
+              uid: user.uid, username, email, role: 'CREATOR',
+              expired: '99-99-9999', active: true
+            });
+            await db.ref(`usernameIndex/${username.toLowerCase()}`).set(user.uid);
+            console.log(`Creator account ready: ${username}`);
+            await admin.app().delete();
+          })().catch(async e => { console.error(e); process.exit(1); });
+          NODE
+          node bootstrap.cjs
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: alyz-${{ inputs.build_id }}-apk
+          path: ${{ steps.project.outputs.dir }}/build/app/outputs/flutter-apk/app-release.apk
+          if-no-files-found: error
+          retention-days: 7
