@@ -136,43 +136,102 @@ jobs:
           CREATOR_USERNAME: Alyz
         run: |
           set -euo pipefail
-          test -n "$FIREBASE_SERVICE_ACCOUNT" || { echo "::error::FIREBASE_SERVICE_ACCOUNT secret is missing"; exit 1; }
-          test -n "$CREATOR_PASSWORD" || { echo "::error::CREATOR_PASSWORD secret is missing"; exit 1; }
+
+          test -n "$FIREBASE_SERVICE_ACCOUNT" || {
+            echo "::error::FIREBASE_SERVICE_ACCOUNT secret is missing"
+            exit 1
+          }
+
+          test -n "$CREATOR_PASSWORD" || {
+            echo "::error::CREATOR_PASSWORD secret is missing"
+            exit 1
+          }
+
           mkdir -p /tmp/firebase-bootstrap
           cd /tmp/firebase-bootstrap
+
           npm init -y >/dev/null 2>&1
-          npm install firebase-admin --no-audit --no-fund
+          npm install firebase-admin@13 --no-audit --no-fund
+
           cat > bootstrap.cjs <<'NODE'
-          const admin = require('firebase-admin');
-          const serviceAccount = JSON.parse(process.env.FIREBASE_SERVICE_ACCOUNT);
-          admin.initializeApp({
-            credential: admin.credential.cert(serviceAccount),
+          const { initializeApp, cert } = require('firebase-admin/app');
+          const { getAuth } = require('firebase-admin/auth');
+          const { getDatabase } = require('firebase-admin/database');
+
+          const serviceAccount = JSON.parse(
+            process.env.FIREBASE_SERVICE_ACCOUNT
+          );
+
+          const app = initializeApp({
+            credential: cert(serviceAccount),
             databaseURL: 'https://alyzchat-default-rtdb.firebaseio.com'
           });
-          (async () => {
+
+          async function main() {
             const username = process.env.CREATOR_USERNAME || 'Alyz';
             const email = `${username.toLowerCase()}@alyzsonic.app`;
             const password = process.env.CREATOR_PASSWORD;
-            const auth = admin.auth();
+
+            const auth = getAuth(app);
             let user;
+
             try {
               user = await auth.getUserByEmail(email);
-              user = await auth.updateUser(user.uid, { password, displayName: username, disabled: false });
-            } catch (e) {
-              if (e.code !== 'auth/user-not-found') throw e;
-              user = await auth.createUser({ email, password, displayName: username, emailVerified: true });
+
+              user = await auth.updateUser(user.uid, {
+                password,
+                displayName: username,
+                disabled: false
+              });
+
+              console.log('Existing Creator account updated.');
+            } catch (error) {
+              if (error.code !== 'auth/user-not-found') {
+                throw error;
+              }
+
+              user = await auth.createUser({
+                email,
+                password,
+                displayName: username,
+                emailVerified: true
+              });
+
+              console.log('New Creator account created.');
             }
-            await auth.setCustomUserClaims(user.uid, { creator: true, role: 'CREATOR' });
-            const db = admin.database();
-            await db.ref(`users/${user.uid}`).update({
-              uid: user.uid, username, email, role: 'CREATOR',
-              expired: '99-99-9999', active: true
+
+            await auth.setCustomUserClaims(user.uid, {
+              creator: true,
+              role: 'CREATOR'
             });
-            await db.ref(`usernameIndex/${username.toLowerCase()}`).set(user.uid);
+
+            const db = getDatabase(app);
+
+            await db.ref(`users/${user.uid}`).update({
+              uid: user.uid,
+              username,
+              email,
+              role: 'CREATOR',
+              expired: '99-99-9999',
+              active: true
+            });
+
+            await db.ref(`usernameIndex/${username.toLowerCase()}`)
+              .set(user.uid);
+
             console.log(`Creator account ready: ${username}`);
-            await admin.app().delete();
-          })().catch(async e => { console.error(e); process.exit(1); });
+          }
+
+          main()
+            .catch(error => {
+              console.error('Creator bootstrap failed:', error);
+              process.exitCode = 1;
+            })
+            .finally(async () => {
+              await app.delete();
+            });
           NODE
+
           node bootstrap.cjs
 
       - name: Upload APK
