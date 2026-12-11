@@ -1,4 +1,4 @@
-name: ALYZ Flutter APK Build + Creator Key
+name: ALYZ Flutter APK Build + Creator Key + Firebase Functions
 run-name: ALYZ BUILD + KEY ${{ inputs.build_id }}
 
 on:
@@ -209,6 +209,7 @@ jobs:
 
           node bootstrap.cjs
 
+      # All Functions files are generated here, so no separate functions/ upload is needed.
       - name: Prepare Firebase Cloud Functions
         shell: bash
         run: |
@@ -286,15 +287,18 @@ jobs:
           exports.createAccount = onCall(async (request) => {
             requireCreator(request);
             const username = cleanString(request.data?.username, "Username", 32);
-            const password = cleanString(request.data?.password, "Password", 128);
+            const password = request.data?.password;
             const expired = cleanString(request.data?.expired, "Expired", 10);
             const role = cleanString(request.data?.role, "Role", 32).toUpperCase();
 
-            if (password.length < 6) {
-              throw new HttpsError("invalid-argument", "Password minimal 6 karakter.");
+            if (!/^[A-Za-z0-9_]{3,24}$/.test(username)) {
+              throw new HttpsError("invalid-argument", "Username hanya boleh huruf, angka, dan underscore (3-24 karakter).");
+            }
+            if (typeof password !== "string" || password.length < 6 || password.length > 128) {
+              throw new HttpsError("invalid-argument", "Password harus 6-128 karakter.");
             }
             if (!validDate(expired)) {
-              throw new HttpsError("invalid-argument", "Expired harus DD-MM-YYYY.");
+              throw new HttpsError("invalid-argument", "Expired harus tanggal valid DD-MM-YYYY.");
             }
             if (!["USER", "ADMIN", "MODERATOR"].includes(role)) {
               throw new HttpsError("invalid-argument", "Role tidak diizinkan.");
@@ -312,15 +316,18 @@ jobs:
               user = await auth.createUser({
                 email, password, displayName: username, emailVerified: true
               });
-              await db.ref(`users/${user.uid}`).set({
-                uid: user.uid, username, email, role, expired, active: true
+              await db.ref().update({
+                [`users/${user.uid}`]: {
+                  uid: user.uid, username, email, role, expired, active: true
+                },
+                [`usernameIndex/${key}`]: user.uid
               });
-              await indexRef.set(user.uid);
               return { success: true, uid: user.uid, username };
             } catch (error) {
               if (user?.uid) {
                 await auth.deleteUser(user.uid).catch(() => {});
                 await db.ref(`users/${user.uid}`).remove().catch(() => {});
+                await indexRef.remove().catch(() => {});
               }
               if (error instanceof HttpsError) throw error;
               if (error.code === "auth/email-already-exists") {
