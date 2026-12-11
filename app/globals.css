@@ -4,6 +4,6 @@ main{max-width:1050px;margin:auto;padding:42px 24px}.top{display:flex;justify-co
 h1{font-size:clamp(42px,8vw,78px);line-height:.95;letter-spacing:-5px;margin:58px 0 12px}.sub{color:#555;font-size:16px}.panel{background:white;border:3px solid #171717;box-shadow:8px 8px 0 #171717;padding:25px;margin-top:30px}
 .drop{border:2px dashed #888;padding:35px 18px;text-align:center;background:#fafafa}.drop input{max-width:100%;margin-top:18px}
 label{display:block;font-size:12px;font-weight:700;margin:20px 0 8px;text-transform:uppercase;letter-spacing:1px}
-input[type=text],input[type=file]{width:100%;padding:14px;border:2px solid #171717;background:white;font:14px 'DM Mono'}
+input[type=text],input[type=password],input[type=file]{width:100%;padding:14px;border:2px solid #171717;background:white;font:14px 'DM Mono'}
 button{border:2px solid #171717;background:#d8ff55;padding:15px 24px;font-weight:800;font-size:14px;cursor:pointer;box-shadow:4px 4px 0 #171717;margin-top:20px}button:disabled{opacity:.5;cursor:not-allowed}
 .meta{font:12px 'DM Mono';color:#666;margin-top:14px}.status{font-weight:800;margin:16px 0}.logs{background:#151515;color:#d8ff55;padding:18px;min-height:170px;max-height:360px;overflow:auto;white-space:pre-wrap;font:12px/1.6 'DM Mono';margin-top:12px}.row{display:flex;gap:12px;align-items:center;flex-wrap:wrap}.link{color:#171717;font-weight:700}.error{color:#b42318;font-weight:700}
