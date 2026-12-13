@@ -1,19 +1,21 @@
-name: Alyz Build
+
+name: ALYZ Flutter APK Build
+run-name: ALYZ BUILD ${{ inputs.build_id }}
 
 on:
   workflow_dispatch:
     inputs:
       build_id:
-        description: Build ID (optional; used to locate a chunk folder)
-        required: false
+        description: Build ID
+        required: true
         type: string
       upload_dir:
-        description: ZIP chunks directory in repository (optional)
-        required: false
+        description: Upload directory
+        required: true
         type: string
       total_chunks:
-        description: Expected number of ZIP chunks (optional)
-        required: false
+        description: Total chunks
+        required: true
         type: string
 
 permissions:
@@ -22,306 +24,115 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 180
+    timeout-minutes: 60
 
     steps:
-      - name: Checkout Repository
+      - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Setup Java 17
-        uses: actions/setup-java@v5
+      - name: Setup Java
+        uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
 
-      - name: Setup Flutter Stable
+      - name: Setup Flutter
         uses: subosito/flutter-action@v2
         with:
-          channel: stable
+          flutter-version: '3.35.7'
           cache: true
 
-      - name: Setup Android Licenses
-        shell: bash
-        run: yes | flutter doctor --android-licenses || true
+      - name: Show Versions
+        run: |
+          flutter --version
+          java -version
 
-      - name: Restore ZIP Chunks or Find Project ZIP
+      - name: Reassemble ZIP
         shell: bash
         env:
-          BUILD_ID: ${{ inputs.build_id }}
           UPLOAD_DIR: ${{ inputs.upload_dir }}
           TOTAL_CHUNKS: ${{ inputs.total_chunks }}
         run: |
           set -euo pipefail
-          mkdir -p /tmp/ifah/project
+          mkdir -p source
+          : > source/upload.zip
 
-          python3 - <<'PY'
-          import os
-          import re
-          import sys
-          import glob
-          import shutil
+          for ((i=0; i<TOTAL_CHUNKS; i++)); do
+            printf -v part 'part-%04d.bin' "$i"
+            test -f "$UPLOAD_DIR/$part"
+            cat "$UPLOAD_DIR/$part" >> source/upload.zip
+          done
 
-          upload = os.environ.get("UPLOAD_DIR", "").strip()
-          build_id = os.environ.get("BUILD_ID", "").strip()
-          expected = os.environ.get("TOTAL_CHUNKS", "").strip()
-          output = "/tmp/ifah/project.zip"
+          unzip -tq source/upload.zip
+          mkdir -p source/project
+          unzip -q source/upload.zip -d source/project
 
-          def natural_key(path):
-              return [
-                  int(x) if x.isdigit() else x.lower()
-                  for x in re.split(r"(\d+)", os.path.basename(path))
-              ]
-
-          folder = None
-          candidates = []
-
-          if upload:
-              candidates.extend([upload, os.path.join(".", upload)])
-
-          if build_id:
-              candidates.extend(
-                  glob.glob(f"**/*{build_id}*", recursive=True)
-              )
-
-          for candidate in candidates:
-              if os.path.isdir(candidate):
-                  folder = os.path.abspath(candidate)
-                  break
-
-          if folder:
-              files = [
-                  os.path.join(folder, name)
-                  for name in os.listdir(folder)
-                  if os.path.isfile(os.path.join(folder, name))
-                  and not name.startswith(".")
-              ]
-              files.sort(key=natural_key)
-
-              if expected:
-                  try:
-                      expected_count = int(expected)
-                  except ValueError:
-                      sys.exit("total_chunks harus berupa angka.")
-                  if len(files) != expected_count:
-                      sys.exit(
-                          f"Chunk ditemukan {len(files)}, "
-                          f"seharusnya {expected_count}."
-                      )
-
-              if not files:
-                  sys.exit("Folder upload kosong.")
-
-              print(f"Folder chunk: {folder}")
-              print(f"Jumlah bagian: {len(files)}")
-              with open(output, "wb") as target:
-                  for path in files:
-                      print("Menggabungkan:", os.path.basename(path))
-                      with open(path, "rb") as source:
-                          shutil.copyfileobj(source, target, 1024 * 1024)
-
-          else:
-              zips = glob.glob("**/*.zip", recursive=True)
-              zips = [
-                  path for path in zips
-                  if ".git/" not in path
-                  and "node_modules/" not in path
-                  and not path.startswith("output/")
-                  and not path.startswith(".github/")
-              ]
-              zips.sort(key=natural_key)
-
-              if not zips:
-                  print("Tidak ada ZIP sumber; memakai project repository.")
-                  sys.exit(0)
-
-              selected = zips[0]
-              print("Menggunakan ZIP:", selected)
-              shutil.copyfile(selected, output)
-
-          print("Sumber ZIP siap.")
-          PY
-
-          if [ -f /tmp/ifah/project.zip ]; then
-            unzip -t /tmp/ifah/project.zip
-            unzip -oq /tmp/ifah/project.zip -d /tmp/ifah/project
-          fi
-
-      - name: Locate All Flutter Projects
-        id: locate
+      - name: Locate Flutter Project
+        id: project
         shell: bash
         run: |
           set -euo pipefail
+          PUBSPEC="$(find source/project -name pubspec.yaml -type f -print -quit)"
 
-          python3 - <<'PY'
-          import os
-          from pathlib import Path
-
-          roots = [
-              Path(os.environ["GITHUB_WORKSPACE"]),
-              Path("/tmp/ifah/project"),
-          ]
-          ignored = {
-              ".git", ".dart_tool", "build", ".gradle",
-              "node_modules", ".pub-cache"
-          }
-          found = set()
-
-          for root in roots:
-              if not root.exists():
-                  continue
-              for current, dirs, files in os.walk(root):
-                  dirs[:] = [d for d in dirs if d not in ignored]
-                  if "pubspec.yaml" not in files:
-                      continue
-
-                  project = Path(current)
-                  android = project / "android"
-                  gradle_files = [
-                      android / "app" / "build.gradle",
-                      android / "app" / "build.gradle.kts",
-                  ]
-                  if android.is_dir() and any(p.is_file() for p in gradle_files):
-                      found.add(str(project.resolve()))
-
-          projects = sorted(found)
-          if not projects:
-              raise SystemExit(
-                  "Tidak ditemukan project Flutter Android "
-                  "(pubspec.yaml dan android/app/build.gradle[.kts])."
-              )
-
-          with open("/tmp/ifah-projects.txt", "w", encoding="utf-8") as f:
-              for project in projects:
-                  f.write(project + "\0")
-
-          print(f"Total project Flutter Android ditemukan: {len(projects)}")
-          for project in projects:
-              print(" -", project)
-          PY
-
-          echo "PROJECT_COUNT=$(python3 - <<'PY'
-          from pathlib import Path
-          data = Path('/tmp/ifah-projects.txt').read_bytes()
-          print(len([x for x in data.split(b'\\0') if x]))
-          PY
-          )" >> "$GITHUB_OUTPUT"
-
-      - name: Setup Gradle Cache
-        uses: gradle/actions/setup-gradle@v4
-
-      - name: Build Every Flutter Project
-        id: build_all
-        shell: bash
-        run: |
-          set -uo pipefail
-          mkdir -p output/apks output/reports
-
-          FLUTTER_BIN="$(readlink -f "$(command -v flutter)")"
-          FLUTTER_ROOT="$(dirname "$(dirname "$FLUTTER_BIN")")"
-          ANDROID_SDK="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
-
-          success=0
-          failed=0
-          index=0
-
-          while IFS= read -r -d '' PROJECT; do
-            index=$((index + 1))
-            NAME="$(basename "$PROJECT")"
-            SAFE_NAME="$(printf '%s' "$NAME" | tr -cs 'A-Za-z0-9._-' '-')"
-            [ -n "$SAFE_NAME" ] || SAFE_NAME="flutter-project-$index"
-            REPORT="output/reports/${SAFE_NAME}-build.log"
-            APK="$PROJECT/build/app/outputs/flutter-apk/app-release.apk"
-
-            echo
-            echo "=================================================="
-            echo "[$index] Building: $PROJECT"
-            echo "=================================================="
-
-            {
-              echo "Project: $PROJECT"
-              echo "Started: $(date -u '+%Y-%m-%d %H:%M:%S UTC')"
-            } > "$REPORT"
-
-            project_ok=1
-
-            (
-              set -euo pipefail
-              cd "$PROJECT"
-
-              mkdir -p android
-              printf 'flutter.sdk=%s\nsdk.dir=%s\n' \
-                "$FLUTTER_ROOT" "$ANDROID_SDK" > android/local.properties
-
-              if [ -f android/gradlew ]; then
-                chmod +x android/gradlew
-              fi
-
-              flutter clean
-              flutter pub get
-
-              flutter analyze --no-pub \
-                > /tmp/ifah-analyze-"$index".txt 2>&1 || true
-
-              flutter build apk \
-                --release \
-                --no-pub \
-                --android-skip-build-dependency-validation
-            ) >> "$REPORT" 2>&1 || project_ok=0
-
-            if [ "$project_ok" -eq 1 ] && [ -s "$APK" ]; then
-              cp "$APK" "output/apks/${SAFE_NAME}-release.apk"
-              echo "RESULT: SUCCESS" | tee -a "$REPORT"
-              success=$((success + 1))
-            else
-              echo "RESULT: FAILED" | tee -a "$REPORT"
-              failed=$((failed + 1))
-            fi
-          done < /tmp/ifah-projects.txt
-
-          {
-            echo "Projects found: $index"
-            echo "Successful builds: $success"
-            echo "Failed builds: $failed"
-          } | tee output/BUILD-SUMMARY.txt
-
-          echo "SUCCESS_COUNT=$success" >> "$GITHUB_OUTPUT"
-          echo "FAILED_COUNT=$failed" >> "$GITHUB_OUTPUT"
-
-          if [ "$success" -eq 0 ]; then
-            echo "::error::Tidak ada project yang berhasil menghasilkan APK."
+          if [ -z "$PUBSPEC" ]; then
+            echo "::error::pubspec.yaml not found"
             exit 1
           fi
 
-      - name: Verify APK Signatures
-        if: always()
+          echo "dir=$(dirname "$PUBSPEC")" >> "$GITHUB_OUTPUT"
+
+      - name: Restore Original Gradle Configuration
+        working-directory: ${{ steps.project.outputs.dir }}
         shell: bash
         run: |
-          set -u
-          APKSIGNER="$(find "$ANDROID_HOME/build-tools" \
-            -name apksigner -type f 2>/dev/null | sort -V | tail -n 1 || true)"
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
 
-          if [ -z "$APKSIGNER" ]; then
-            echo "apksigner tidak ditemukan; verifikasi dilewati."
-            exit 0
-          fi
+          wrapper = Path("android/gradle/wrapper/gradle-wrapper.properties")
+          if wrapper.exists():
+              s = wrapper.read_text()
+              s = re.sub(
+                  r"(?m)^distributionUrl=.*$",
+                  "distributionUrl=https\\://services.gradle.org/distributions/gradle-8.12-all.zip",
+                  s
+              )
+              wrapper.write_text(s)
 
-          found=0
-          while IFS= read -r -d '' APK; do
-            found=1
-            echo "Memverifikasi: $APK"
-            "$APKSIGNER" verify --verbose "$APK" || true
-            sha256sum "$APK"
-          done < <(find output/apks -type f -name '*.apk' -print0)
+          for p in [
+              Path("android/settings.gradle"),
+              Path("android/settings.gradle.kts")
+          ]:
+              if p.exists():
+                  s = p.read_text()
+                  s = re.sub(
+                      r'(["\']com\.android\.application["\']\s*version\s*["\'])9\.1\.1(["\'])',
+                      r'\g<1>8.9.1\g<2>',
+                      s
+                  )
+                  s = re.sub(
+                      r'(id\s*\(\s*"com\.android\.application"\s*\)\s*version\s*")9\.1\.1(")',
+                      r'\g<1>8.9.1\g<2>',
+                      s
+                  )
+                  p.write_text(s)
 
-          if [ "$found" -eq 0 ]; then
-            echo "Belum ada APK untuk diverifikasi."
-          fi
+          print("Using Gradle 8.12 and AGP 8.9.1 where declared.")
+          PY
 
-      - name: Upload All APKs and Reports
-        if: always()
+      - name: Flutter Pub Get
+        working-directory: ${{ steps.project.outputs.dir }}
+        run: flutter pub get
+
+      - name: Build APK
+        working-directory: ${{ steps.project.outputs.dir }}
+        run: flutter build apk --release
+
+      - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: IFAH-PROJECT-ALL-APKS
-          path: output/
-          if-no-files-found: warn
-          retention-days: 14
+          name: alyz-${{ inputs.build_id }}-apk
+          path: ${{ steps.project.outputs.dir }}/build/app/outputs/flutter-apk/app-release.apk
+          if-no-files-found: error
+          retention-days: 7
