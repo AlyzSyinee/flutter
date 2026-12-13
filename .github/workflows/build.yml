@@ -1,5 +1,5 @@
 
-name: ALSPOTIFY Auto Release
+name: ALSPOTIFY @aizxstechu
 
 on:
   workflow_dispatch:
@@ -9,7 +9,7 @@ on:
         required: false
         type: string
       upload_dir:
-        description: ZIP upload directory
+        description: ZIP chunks directory
         required: false
         type: string
       total_chunks:
@@ -26,7 +26,7 @@ jobs:
     timeout-minutes: 60
 
     steps:
-      - name: Checkout
+      - name: Checkout Repository
         uses: actions/checkout@v4
 
       - name: Setup Java 17
@@ -41,9 +41,10 @@ jobs:
           channel: stable
           cache: true
 
-      - name: Restore ZIP Chunks
+      - name: Restore Uploaded ZIP
         shell: bash
         env:
+          BUILD_ID: ${{ inputs.build_id }}
           UPLOAD_DIR: ${{ inputs.upload_dir }}
           TOTAL_CHUNKS: ${{ inputs.total_chunks }}
         run: |
@@ -51,28 +52,79 @@ jobs:
           mkdir -p /tmp/alspotify
 
           if [ -n "$UPLOAD_DIR" ] && [ -d "$UPLOAD_DIR" ]; then
-            find "$UPLOAD_DIR" -maxdepth 1 -type f -print
-            cat "$UPLOAD_DIR"/* > /tmp/alspotify/project.zip
+            python3 - <<'PY'
+          import os
+          import re
+          import sys
+
+          folder = os.environ["UPLOAD_DIR"]
+          expected = os.environ.get("TOTAL_CHUNKS", "").strip()
+
+          files = [
+              os.path.join(folder, f)
+              for f in os.listdir(folder)
+              if os.path.isfile(os.path.join(folder, f))
+              and not f.startswith(".")
+          ]
+
+          def natural_key(path):
+              name = os.path.basename(path)
+              return [
+                  int(x) if x.isdigit() else x.lower()
+                  for x in re.split(r"(\d+)", name)
+              ]
+
+          files.sort(key=natural_key)
+
+          if not files:
+              sys.exit("Tidak ada file chunk di upload_dir.")
+
+          if expected:
+              try:
+                  count = int(expected)
+              except ValueError:
+                  sys.exit("total_chunks bukan angka yang valid.")
+
+              if len(files) != count:
+                  sys.exit(
+                      f"Jumlah chunk salah: ditemukan {len(files)}, "
+                      f"seharusnya {count}."
+                  )
+
+          output = "/tmp/alspotify/project.zip"
+
+          with open(output, "wb") as target:
+              for path in files:
+                  print("Menggabungkan:", os.path.basename(path))
+                  with open(path, "rb") as source:
+                      while True:
+                          block = source.read(1024 * 1024)
+                          if not block:
+                              break
+                          target.write(block)
+
+          print("ZIP berhasil dirangkai:", output)
+          PY
           else
             ZIP=$(find . -type f -iname '*.zip' \
               -not -path './.git/*' | head -n 1)
 
-            if [ -n "$ZIP" ]; then
-              cp "$ZIP" /tmp/alspotify/project.zip
+            if [ -z "$ZIP" ]; then
+              echo "ZIP atau folder chunk tidak ditemukan."
+              exit 1
             fi
-          fi
 
-          if [ ! -s /tmp/alspotify/project.zip ]; then
-            echo "ZIP tidak ditemukan atau kosong."
-            exit 1
+            cp "$ZIP" /tmp/alspotify/project.zip
           fi
 
           unzip -t /tmp/alspotify/project.zip
+          mkdir -p /tmp/alspotify/project
           unzip -oq /tmp/alspotify/project.zip -d /tmp/alspotify/project
 
       - name: Locate Flutter Project
         shell: bash
         run: |
+          set -e
           PROJECT=$(find /tmp/alspotify/project \
             -name pubspec.yaml -print -quit | xargs -r dirname)
 
@@ -82,62 +134,98 @@ jobs:
           fi
 
           echo "PROJECT_DIR=$PROJECT" >> "$GITHUB_ENV"
+          echo "Flutter project: $PROJECT"
 
-      - name: Get Dependencies
+      - name: Setup Flutter Dependencies
         run: |
           cd "$PROJECT_DIR"
+          flutter --version
+          flutter doctor -v || true
           flutter pub get
 
       - name: Analyze Dart
+        shell: bash
         continue-on-error: true
         run: |
           cd "$PROJECT_DIR"
           mkdir -p build_reports
-          flutter analyze > build_reports/analyze.txt 2>&1 || true
-          cat build_reports/analyze.txt
+          flutter analyze --no-pub \
+            > build_reports/flutter-analyze.txt 2>&1 || true
+          cat build_reports/flutter-analyze.txt
 
-      - name: Safe Dart Fix
-        continue-on-error: true
+      - name: Check Project Imports
+        shell: bash
         run: |
           cd "$PROJECT_DIR"
-          dart fix --apply
-          flutter pub get
+          echo "===== IMPORTS ====="
+          grep -R -n "package:material_ui" lib || true
+          echo "===== DEPENDENCIES ====="
+          flutter pub deps
 
-      - name: Configure Release Debug Signing
+      - name: Configure Automatic Release Signing
         shell: bash
         run: |
           cd "$PROJECT_DIR"
           python3 - <<'PY'
           from pathlib import Path
+          import re
 
-          p = Path("android/app/build.gradle")
-          if not p.exists():
-              raise SystemExit("android/app/build.gradle tidak ditemukan")
+          path = Path("android/app/build.gradle")
+          if not path.exists():
+              raise SystemExit("android/app/build.gradle tidak ditemukan.")
 
-          s = p.read_text()
+          text = path.read_text()
 
-          if "signingConfig signingConfigs.debug" not in s:
-              if "buildTypes {" not in s:
-                  raise SystemExit("Blok buildTypes tidak ditemukan")
+          pattern = r'buildTypes\s*\{\s*release\s*\{.*?\n\s*\}'
+          replacement = """buildTypes {
+                  release {
+                      signingConfig signingConfigs.debug
+                      minifyEnabled false
+                      shrinkResources false
+                  }
+              }"""
 
-              s = s.replace(
-                  "buildTypes {",
-                  "buildTypes {\n        release {\n            signingConfig signingConfigs.debug\n        }",
-                  1
+          updated, count = re.subn(
+              pattern,
+              replacement,
+              text,
+              count=1,
+              flags=re.S
+          )
+
+          if count != 1:
+              raise SystemExit(
+                  "Blok buildTypes release tidak dikenali. "
+                  "Konfigurasi tidak diubah."
               )
 
-          p.write_text(s)
+          path.write_text(updated)
+          print("Release signing memakai debug signing otomatis.")
           PY
+
+      - name: Validate Android Gradle
+        run: |
+          cd "$PROJECT_DIR/android"
+          chmod +x gradlew
+          ./gradlew --version
 
       - name: Build Release APK
         run: |
           cd "$PROJECT_DIR"
+          flutter clean
+          flutter pub get
           flutter build apk --release
 
-      - name: Verify APK Signature
+      - name: Verify APK
+        shell: bash
         run: |
+          set -e
           APK="$PROJECT_DIR/build/app/outputs/flutter-apk/app-release.apk"
-          test -s "$APK"
+
+          if [ ! -s "$APK" ]; then
+            echo "APK release tidak ditemukan."
+            exit 1
+          fi
 
           APKSIGNER=$(find "$ANDROID_HOME/build-tools" \
             -name apksigner -type f | sort -V | tail -n 1)
@@ -151,25 +239,35 @@ jobs:
           sha256sum "$APK"
           ls -lh "$APK"
 
-      - name: Collect Output
+      - name: Collect APK and Reports
         if: always()
+        shell: bash
         run: |
           mkdir -p output
 
-          if [ -f "$PROJECT_DIR/build/app/outputs/flutter-apk/app-release.apk" ]; then
-            cp "$PROJECT_DIR/build/app/outputs/flutter-apk/app-release.apk" \
-              output/ALSPOTIFY-release.apk
+          APK="$PROJECT_DIR/build/app/outputs/flutter-apk/app-release.apk"
+
+          if [ -f "$APK" ]; then
+            cp "$APK" output/ALSPOTIFY-LIQUID-GLASS-RELEASE.apk
           fi
 
-          if [ -f "$PROJECT_DIR/build_reports/analyze.txt" ]; then
-            cp "$PROJECT_DIR/build_reports/analyze.txt" output/
+          REPORT="$PROJECT_DIR/build_reports/flutter-analyze.txt"
+
+          if [ -f "$REPORT" ]; then
+            cp "$REPORT" output/
           fi
 
-      - name: Upload APK and Reports
+          if [ -d "$PROJECT_DIR/build" ]; then
+            find "$PROJECT_DIR/build" -maxdepth 2 \
+              -type f -name "*.log" \
+              -exec cp {} output/ \; || true
+          fi
+
+      - name: Upload Release APK and Reports
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: ALSPOTIFY-RELEASE-OUTPUT
+          name: ALSPOTIFY-LIQUID-GLASS-RELEASE
           path: output/
           if-no-files-found: warn
           retention-days: 14
