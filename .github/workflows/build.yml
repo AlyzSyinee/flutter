@@ -1,3 +1,4 @@
+
 name: ALYZ Flutter APK Build
 run-name: ALYZ BUILD ${{ inputs.build_id }}
 
@@ -5,137 +6,177 @@ on:
   workflow_dispatch:
     inputs:
       build_id:
-        description: Build identifier
+        description: Build ID
         required: true
         type: string
-
       upload_dir:
-        description: Directory containing uploaded ZIP chunks
+        description: Upload directory
         required: true
         type: string
-
       total_chunks:
-        description: Number of uploaded chunks
+        description: Total chunks
         required: true
         type: string
 
 permissions:
   contents: read
-  actions: read
 
 jobs:
   build:
-    name: Build ALSPOTIFY APK
+    name: Build Signed ALSPOTIFY APK
     runs-on: ubuntu-latest
+    timeout-minutes: 60
 
     steps:
-      # 1. Checkout repository
-      - name: Checkout repository
+      - name: Checkout
         uses: actions/checkout@v4
 
-      # 2. Reassemble uploaded ZIP chunks
-      - name: Reassemble uploaded ZIP
-        env:
-          UPLOAD_DIR: ${{ inputs.upload_dir }}
-          TOTAL_CHUNKS: ${{ inputs.total_chunks }}
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          if ! [[ "$TOTAL_CHUNKS" =~ ^[0-9]+$ ]] || [ "$TOTAL_CHUNKS" -lt 1 ]; then
-            echo "Invalid total_chunks value"
-            exit 1
-          fi
-
-          if [ ! -d "$UPLOAD_DIR" ]; then
-            echo "Upload directory not found: $UPLOAD_DIR"
-            exit 1
-          fi
-
-          mkdir -p source
-          : > source/project.zip
-
-          for ((i=0; i<TOTAL_CHUNKS; i++)); do
-            part=$(printf "%s/part-%04d.bin" "$UPLOAD_DIR" "$i")
-
-            if [ ! -f "$part" ]; then
-              echo "Chunk tidak ditemukan: $part"
-              exit 1
-            fi
-
-            cat "$part" >> source/project.zip
-          done
-
-          unzip -tq source/project.zip
-          unzip -q source/project.zip -d source/project
-
-          PUBSPEC="$(find source/project -name pubspec.yaml -print -quit)"
-
-          if [ -z "$PUBSPEC" ]; then
-            echo "pubspec.yaml tidak ditemukan"
-            exit 1
-          fi
-
-          ROOT="$(dirname "$PUBSPEC")"
-          echo "PROJECT_ROOT=$ROOT" >> "$GITHUB_ENV"
-
-          echo "Flutter project found at: $ROOT"
-
-      # 3. Setup Java 17
-      - name: Set up Java
+      - name: Setup Java
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
 
-      # 4. Setup Flutter 3.50.2
-      - name: Set up Flutter
+      - name: Setup Flutter
         uses: subosito/flutter-action@v2
         with:
           flutter-version: '3.50.2'
           channel: stable
           cache: true
 
-      # 5. Show tool versions
-      - name: Check build environment
+      - name: Show Versions
         run: |
           flutter --version
           java -version
 
-      # 6. Install Flutter dependencies
-      - name: Install dependencies
-        working-directory: ${{ env.PROJECT_ROOT }}
-        run: flutter pub get
-
-      # 7. Analyze source code
-      - name: Analyze source
-        working-directory: ${{ env.PROJECT_ROOT }}
-        continue-on-error: true
-        run: flutter analyze
-
-      # 8. Build release APK
-      - name: Build release APK
-        working-directory: ${{ env.PROJECT_ROOT }}
-        run: flutter build apk --release
-
-      # 9. Verify APK
-      - name: Verify APK
-        working-directory: ${{ env.PROJECT_ROOT }}
+      - name: Reassemble ZIP
+        shell: bash
+        env:
+          UPLOAD_DIR: ${{ inputs.upload_dir }}
+          TOTAL_CHUNKS: ${{ inputs.total_chunks }}
         run: |
-          APK="build/app/outputs/flutter-apk/app-release.apk"
+          set -euo pipefail
 
-          if [ ! -f "$APK" ]; then
-            echo "APK tidak ditemukan!"
+          if ! [[ "$TOTAL_CHUNKS" =~ ^[0-9]+$ ]] || [ "$TOTAL_CHUNKS" -lt 1 ]; then
+            echo "::error::Invalid total_chunks"
             exit 1
           fi
 
+          if [ ! -d "$UPLOAD_DIR" ]; then
+            echo "::error::Upload directory not found"
+            exit 1
+          fi
+
+          mkdir -p source
+          : > source/upload.zip
+
+          for ((i=0; i<TOTAL_CHUNKS; i++)); do
+            printf -v part 'part-%04d.bin' "$i"
+
+            if [ ! -f "$UPLOAD_DIR/$part" ]; then
+              echo "::error::Missing chunk: $part"
+              exit 1
+            fi
+
+            cat "$UPLOAD_DIR/$part" >> source/upload.zip
+          done
+
+          unzip -tq source/upload.zip
+          mkdir -p source/project
+          unzip -q source/upload.zip -d source/project
+
+      - name: Locate Flutter Project
+        id: project
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          PUBSPEC="$(find source/project -name pubspec.yaml -type f -print -quit)"
+
+          if [ -z "$PUBSPEC" ]; then
+            echo "::error::pubspec.yaml not found"
+            exit 1
+          fi
+
+          echo "dir=$(dirname "$PUBSPEC")" >> "$GITHUB_OUTPUT"
+
+      - name: Configure Release Signing
+        working-directory: ${{ steps.project.outputs.dir }}
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          if [ -z "$KEYSTORE_BASE64" ] || \
+             [ -z "$KEYSTORE_PASSWORD" ] || \
+             [ -z "$KEY_ALIAS" ] || \
+             [ -z "$KEY_PASSWORD" ]; then
+            echo "::error::Release signing secrets are missing"
+            exit 1
+          fi
+
+          mkdir -p android/app
+
+          printf '%s' "$KEYSTORE_BASE64" \
+            | base64 --decode > android/app/upload-keystore.jks
+
+          test -s android/app/upload-keystore.jks
+
+          cat > android/key.properties <<EOF
+          storePassword=$KEYSTORE_PASSWORD
+          keyPassword=$KEY_PASSWORD
+          keyAlias=$KEY_ALIAS
+          storeFile=upload-keystore.jks
+          EOF
+
+          echo "Release signing configured."
+
+      - name: Flutter Pub Get
+        working-directory: ${{ steps.project.outputs.dir }}
+        run: flutter pub get
+
+      - name: Analyze Source
+        working-directory: ${{ steps.project.outputs.dir }}
+        continue-on-error: true
+        run: flutter analyze
+
+      - name: Build Signed APK
+        working-directory: ${{ steps.project.outputs.dir }}
+        run: flutter build apk --release
+
+      - name: Verify APK Signature
+        working-directory: ${{ steps.project.outputs.dir }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          APK="build/app/outputs/flutter-apk/app-release.apk"
+
+          if [ ! -f "$APK" ]; then
+            echo "::error::APK not found"
+            exit 1
+          fi
+
+          APKSIGNER="$(find "$ANDROID_HOME/build-tools" \
+            -name apksigner -type f | sort -V | tail -n 1)"
+
+          if [ -z "$APKSIGNER" ]; then
+            echo "::error::apksigner not found"
+            exit 1
+          fi
+
+          "$APKSIGNER" verify --verbose --print-certs "$APK"
+
           ls -lh "$APK"
 
-      # 10. Upload APK artifact
-      - name: Upload APK artifact
+      - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: alyz-${{ inputs.build_id }}-apk
-          path: ${{ env.PROJECT_ROOT }}/build/app/outputs/flutter-apk/app-release.apk
+          name: alyz-${{ inputs.build_id }}-signed-apk
+          path: ${{ steps.project.outputs.dir }}/build/app/outputs/flutter-apk/app-release.apk
           if-no-files-found: error
           retention-days: 7
