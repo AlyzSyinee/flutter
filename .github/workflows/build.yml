@@ -3,8 +3,19 @@ name: ALSPOTIFY Auto Release
 
 on:
   workflow_dispatch:
-  push:
-    branches: [main]
+    inputs:
+      build_id:
+        description: Build ID
+        required: false
+        type: string
+      upload_dir:
+        description: ZIP upload directory
+        required: false
+        type: string
+      total_chunks:
+        description: Total ZIP chunks
+        required: false
+        type: string
 
 permissions:
   contents: read
@@ -18,35 +29,61 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Setup Java
+      - name: Setup Java 17
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
 
-      - name: Setup Flutter
+      - name: Setup Flutter Stable
         uses: subosito/flutter-action@v2
         with:
           channel: stable
           cache: true
 
+      - name: Restore ZIP Chunks
+        shell: bash
+        env:
+          UPLOAD_DIR: ${{ inputs.upload_dir }}
+          TOTAL_CHUNKS: ${{ inputs.total_chunks }}
+        run: |
+          set -e
+          mkdir -p /tmp/alspotify
+
+          if [ -n "$UPLOAD_DIR" ] && [ -d "$UPLOAD_DIR" ]; then
+            find "$UPLOAD_DIR" -maxdepth 1 -type f -print
+            cat "$UPLOAD_DIR"/* > /tmp/alspotify/project.zip
+          else
+            ZIP=$(find . -type f -iname '*.zip' \
+              -not -path './.git/*' | head -n 1)
+
+            if [ -n "$ZIP" ]; then
+              cp "$ZIP" /tmp/alspotify/project.zip
+            fi
+          fi
+
+          if [ ! -s /tmp/alspotify/project.zip ]; then
+            echo "ZIP tidak ditemukan atau kosong."
+            exit 1
+          fi
+
+          unzip -t /tmp/alspotify/project.zip
+          unzip -oq /tmp/alspotify/project.zip -d /tmp/alspotify/project
+
       - name: Locate Flutter Project
         shell: bash
         run: |
-          set -e
-          PROJECT=$(find . -name pubspec.yaml \
-            -not -path './.git/*' \
-            -print -quit | xargs -r dirname)
+          PROJECT=$(find /tmp/alspotify/project \
+            -name pubspec.yaml -print -quit | xargs -r dirname)
 
           if [ -z "$PROJECT" ]; then
-            echo "Flutter project not found"
+            echo "pubspec.yaml tidak ditemukan."
             exit 1
           fi
 
           echo "PROJECT_DIR=$PROJECT" >> "$GITHUB_ENV"
-          echo "Project: $PROJECT"
 
-      - name: Flutter Dependencies
+      - name: Get Dependencies
         run: |
           cd "$PROJECT_DIR"
           flutter pub get
@@ -55,9 +92,18 @@ jobs:
         continue-on-error: true
         run: |
           cd "$PROJECT_DIR"
-          flutter analyze
+          mkdir -p build_reports
+          flutter analyze > build_reports/analyze.txt 2>&1 || true
+          cat build_reports/analyze.txt
 
-      - name: Configure Automatic Release Signing
+      - name: Safe Dart Fix
+        continue-on-error: true
+        run: |
+          cd "$PROJECT_DIR"
+          dart fix --apply
+          flutter pub get
+
+      - name: Configure Release Debug Signing
         shell: bash
         run: |
           cd "$PROJECT_DIR"
@@ -65,22 +111,19 @@ jobs:
           from pathlib import Path
 
           p = Path("android/app/build.gradle")
+          if not p.exists():
+              raise SystemExit("android/app/build.gradle tidak ditemukan")
+
           s = p.read_text()
 
-          if "signingConfigs" not in s:
-              block = """
-              signingConfigs {
-                  release {
-                      signingConfig signingConfigs.debug
-                  }
-              }
-              """
-              s = s.replace("    buildTypes {", block + "\n    buildTypes {")
+          if "signingConfig signingConfigs.debug" not in s:
+              if "buildTypes {" not in s:
+                  raise SystemExit("Blok buildTypes tidak ditemukan")
 
-          if "signingConfig signingConfigs.release" not in s:
               s = s.replace(
                   "buildTypes {",
-                  "buildTypes {\n        release {\n            signingConfig signingConfigs.debug\n        }"
+                  "buildTypes {\n        release {\n            signingConfig signingConfigs.debug\n        }",
+                  1
               )
 
           p.write_text(s)
@@ -91,19 +134,42 @@ jobs:
           cd "$PROJECT_DIR"
           flutter build apk --release
 
-      - name: Verify APK
+      - name: Verify APK Signature
         run: |
           APK="$PROJECT_DIR/build/app/outputs/flutter-apk/app-release.apk"
           test -s "$APK"
+
           APKSIGNER=$(find "$ANDROID_HOME/build-tools" \
             -name apksigner -type f | sort -V | tail -n 1)
+
+          if [ -z "$APKSIGNER" ]; then
+            echo "apksigner tidak ditemukan."
+            exit 1
+          fi
+
           "$APKSIGNER" verify --verbose "$APK"
+          sha256sum "$APK"
           ls -lh "$APK"
 
-      - name: Upload Release APK
+      - name: Collect Output
+        if: always()
+        run: |
+          mkdir -p output
+
+          if [ -f "$PROJECT_DIR/build/app/outputs/flutter-apk/app-release.apk" ]; then
+            cp "$PROJECT_DIR/build/app/outputs/flutter-apk/app-release.apk" \
+              output/ALSPOTIFY-release.apk
+          fi
+
+          if [ -f "$PROJECT_DIR/build_reports/analyze.txt" ]; then
+            cp "$PROJECT_DIR/build_reports/analyze.txt" output/
+          fi
+
+      - name: Upload APK and Reports
+        if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: ALSPOTIFY-RELEASE-APK
-          path: ${{ env.PROJECT_DIR }}/build/app/outputs/flutter-apk/app-release.apk
-          if-no-files-found: error
+          name: ALSPOTIFY-RELEASE-OUTPUT
+          path: output/
+          if-no-files-found: warn
           retention-days: 14
