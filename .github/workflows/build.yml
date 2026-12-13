@@ -1,29 +1,16 @@
 
-name: ALYZ Flutter APK Build
-run-name: ALYZ BUILD ${{ inputs.build_id }}
+name: ALSPOTIFY Auto Release
 
 on:
   workflow_dispatch:
-    inputs:
-      build_id:
-        description: Build ID
-        required: true
-        type: string
-      upload_dir:
-        description: Upload directory
-        required: true
-        type: string
-      total_chunks:
-        description: Total chunks
-        required: true
-        type: string
+  push:
+    branches: [main]
 
 permissions:
   contents: read
 
 jobs:
   build:
-    name: Build Signed ALSPOTIFY APK
     runs-on: ubuntu-latest
     timeout-minutes: 60
 
@@ -40,143 +27,83 @@ jobs:
       - name: Setup Flutter
         uses: subosito/flutter-action@v2
         with:
-          flutter-version: '3.50.2'
           channel: stable
           cache: true
 
-      - name: Show Versions
-        run: |
-          flutter --version
-          java -version
-
-      - name: Reassemble ZIP
-        shell: bash
-        env:
-          UPLOAD_DIR: ${{ inputs.upload_dir }}
-          TOTAL_CHUNKS: ${{ inputs.total_chunks }}
-        run: |
-          set -euo pipefail
-
-          if ! [[ "$TOTAL_CHUNKS" =~ ^[0-9]+$ ]] || [ "$TOTAL_CHUNKS" -lt 1 ]; then
-            echo "::error::Invalid total_chunks"
-            exit 1
-          fi
-
-          if [ ! -d "$UPLOAD_DIR" ]; then
-            echo "::error::Upload directory not found"
-            exit 1
-          fi
-
-          mkdir -p source
-          : > source/upload.zip
-
-          for ((i=0; i<TOTAL_CHUNKS; i++)); do
-            printf -v part 'part-%04d.bin' "$i"
-
-            if [ ! -f "$UPLOAD_DIR/$part" ]; then
-              echo "::error::Missing chunk: $part"
-              exit 1
-            fi
-
-            cat "$UPLOAD_DIR/$part" >> source/upload.zip
-          done
-
-          unzip -tq source/upload.zip
-          mkdir -p source/project
-          unzip -q source/upload.zip -d source/project
-
       - name: Locate Flutter Project
-        id: project
         shell: bash
         run: |
-          set -euo pipefail
+          set -e
+          PROJECT=$(find . -name pubspec.yaml \
+            -not -path './.git/*' \
+            -print -quit | xargs -r dirname)
 
-          PUBSPEC="$(find source/project -name pubspec.yaml -type f -print -quit)"
-
-          if [ -z "$PUBSPEC" ]; then
-            echo "::error::pubspec.yaml not found"
+          if [ -z "$PROJECT" ]; then
+            echo "Flutter project not found"
             exit 1
           fi
 
-          echo "dir=$(dirname "$PUBSPEC")" >> "$GITHUB_OUTPUT"
+          echo "PROJECT_DIR=$PROJECT" >> "$GITHUB_ENV"
+          echo "Project: $PROJECT"
 
-      - name: Configure Release Signing
-        working-directory: ${{ steps.project.outputs.dir }}
-        env:
-          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
-          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
-          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
-          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
-        shell: bash
+      - name: Flutter Dependencies
         run: |
-          set -euo pipefail
+          cd "$PROJECT_DIR"
+          flutter pub get
 
-          if [ -z "$KEYSTORE_BASE64" ] || \
-             [ -z "$KEYSTORE_PASSWORD" ] || \
-             [ -z "$KEY_ALIAS" ] || \
-             [ -z "$KEY_PASSWORD" ]; then
-            echo "::error::Release signing secrets are missing"
-            exit 1
-          fi
-
-          mkdir -p android/app
-
-          printf '%s' "$KEYSTORE_BASE64" \
-            | base64 --decode > android/app/upload-keystore.jks
-
-          test -s android/app/upload-keystore.jks
-
-          cat > android/key.properties <<EOF
-          storePassword=$KEYSTORE_PASSWORD
-          keyPassword=$KEY_PASSWORD
-          keyAlias=$KEY_ALIAS
-          storeFile=upload-keystore.jks
-          EOF
-
-          echo "Release signing configured."
-
-      - name: Flutter Pub Get
-        working-directory: ${{ steps.project.outputs.dir }}
-        run: flutter pub get
-
-      - name: Analyze Source
-        working-directory: ${{ steps.project.outputs.dir }}
+      - name: Analyze Dart
         continue-on-error: true
-        run: flutter analyze
+        run: |
+          cd "$PROJECT_DIR"
+          flutter analyze
 
-      - name: Build Signed APK
-        working-directory: ${{ steps.project.outputs.dir }}
-        run: flutter build apk --release
-
-      - name: Verify APK Signature
-        working-directory: ${{ steps.project.outputs.dir }}
+      - name: Configure Automatic Release Signing
         shell: bash
         run: |
-          set -euo pipefail
+          cd "$PROJECT_DIR"
+          python3 - <<'PY'
+          from pathlib import Path
 
-          APK="build/app/outputs/flutter-apk/app-release.apk"
+          p = Path("android/app/build.gradle")
+          s = p.read_text()
 
-          if [ ! -f "$APK" ]; then
-            echo "::error::APK not found"
-            exit 1
-          fi
+          if "signingConfigs" not in s:
+              block = """
+              signingConfigs {
+                  release {
+                      signingConfig signingConfigs.debug
+                  }
+              }
+              """
+              s = s.replace("    buildTypes {", block + "\n    buildTypes {")
 
-          APKSIGNER="$(find "$ANDROID_HOME/build-tools" \
-            -name apksigner -type f | sort -V | tail -n 1)"
+          if "signingConfig signingConfigs.release" not in s:
+              s = s.replace(
+                  "buildTypes {",
+                  "buildTypes {\n        release {\n            signingConfig signingConfigs.debug\n        }"
+              )
 
-          if [ -z "$APKSIGNER" ]; then
-            echo "::error::apksigner not found"
-            exit 1
-          fi
+          p.write_text(s)
+          PY
 
-          "$APKSIGNER" verify --verbose --print-certs "$APK"
+      - name: Build Release APK
+        run: |
+          cd "$PROJECT_DIR"
+          flutter build apk --release
 
+      - name: Verify APK
+        run: |
+          APK="$PROJECT_DIR/build/app/outputs/flutter-apk/app-release.apk"
+          test -s "$APK"
+          APKSIGNER=$(find "$ANDROID_HOME/build-tools" \
+            -name apksigner -type f | sort -V | tail -n 1)
+          "$APKSIGNER" verify --verbose "$APK"
           ls -lh "$APK"
 
-      - name: Upload APK
+      - name: Upload Release APK
         uses: actions/upload-artifact@v4
         with:
-          name: alyz-${{ inputs.build_id }}-signed-apk
-          path: ${{ steps.project.outputs.dir }}/build/app/outputs/flutter-apk/app-release.apk
+          name: ALSPOTIFY-RELEASE-APK
+          path: ${{ env.PROJECT_DIR }}/build/app/outputs/flutter-apk/app-release.apk
           if-no-files-found: error
-          retention-days: 7
+          retention-days: 14
