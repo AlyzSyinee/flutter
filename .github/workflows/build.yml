@@ -1,5 +1,6 @@
 name: ALYZ Flutter APK Build
 run-name: ALYZ BUILD ${{ inputs.build_id }}
+
 on:
   workflow_dispatch:
     inputs:
@@ -7,64 +8,134 @@ on:
         description: Build identifier
         required: true
         type: string
+
       upload_dir:
         description: Directory containing uploaded ZIP chunks
         required: true
         type: string
+
       total_chunks:
         description: Number of uploaded chunks
         required: true
         type: string
+
 permissions:
   contents: read
   actions: read
+
 jobs:
   build:
+    name: Build ALSPOTIFY APK
     runs-on: ubuntu-latest
+
     steps:
-      - name: Checkout runner and uploaded chunks
+      # 1. Checkout repository
+      - name: Checkout repository
         uses: actions/checkout@v4
+
+      # 2. Reassemble uploaded ZIP chunks
       - name: Reassemble uploaded ZIP
         env:
           UPLOAD_DIR: ${{ inputs.upload_dir }}
           TOTAL_CHUNKS: ${{ inputs.total_chunks }}
+        shell: bash
         run: |
           set -euo pipefail
+
+          if ! [[ "$TOTAL_CHUNKS" =~ ^[0-9]+$ ]] || [ "$TOTAL_CHUNKS" -lt 1 ]; then
+            echo "Invalid total_chunks value"
+            exit 1
+          fi
+
+          if [ ! -d "$UPLOAD_DIR" ]; then
+            echo "Upload directory not found: $UPLOAD_DIR"
+            exit 1
+          fi
+
           mkdir -p source
           : > source/project.zip
+
           for ((i=0; i<TOTAL_CHUNKS; i++)); do
             part=$(printf "%s/part-%04d.bin" "$UPLOAD_DIR" "$i")
-            test -f "$part" || { echo "Chunk tidak ditemukan: $part"; exit 1; }
+
+            if [ ! -f "$part" ]; then
+              echo "Chunk tidak ditemukan: $part"
+              exit 1
+            fi
+
             cat "$part" >> source/project.zip
           done
+
+          unzip -tq source/project.zip
           unzip -q source/project.zip -d source/project
+
           PUBSPEC="$(find source/project -name pubspec.yaml -print -quit)"
-          if [ -z "$PUBSPEC" ]; then echo "pubspec.yaml tidak ditemukan"; exit 1; fi
+
+          if [ -z "$PUBSPEC" ]; then
+            echo "pubspec.yaml tidak ditemukan"
+            exit 1
+          fi
+
           ROOT="$(dirname "$PUBSPEC")"
           echo "PROJECT_ROOT=$ROOT" >> "$GITHUB_ENV"
+
+          echo "Flutter project found at: $ROOT"
+
+      # 3. Setup Java 17
       - name: Set up Java
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
+
+      # 4. Setup Flutter 3.50.2
       - name: Set up Flutter
         uses: subosito/flutter-action@v2
         with:
+          flutter-version: '3.50.2'
           channel: stable
           cache: true
+
+      # 5. Show tool versions
+      - name: Check build environment
+        run: |
+          flutter --version
+          java -version
+
+      # 6. Install Flutter dependencies
       - name: Install dependencies
         working-directory: ${{ env.PROJECT_ROOT }}
         run: flutter pub get
+
+      # 7. Analyze source code
       - name: Analyze source
         working-directory: ${{ env.PROJECT_ROOT }}
         continue-on-error: true
         run: flutter analyze
+
+      # 8. Build release APK
       - name: Build release APK
         working-directory: ${{ env.PROJECT_ROOT }}
         run: flutter build apk --release
+
+      # 9. Verify APK
+      - name: Verify APK
+        working-directory: ${{ env.PROJECT_ROOT }}
+        run: |
+          APK="build/app/outputs/flutter-apk/app-release.apk"
+
+          if [ ! -f "$APK" ]; then
+            echo "APK tidak ditemukan!"
+            exit 1
+          fi
+
+          ls -lh "$APK"
+
+      # 10. Upload APK artifact
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
           name: alyz-${{ inputs.build_id }}-apk
           path: ${{ env.PROJECT_ROOT }}/build/app/outputs/flutter-apk/app-release.apk
+          if-no-files-found: error
           retention-days: 7
