@@ -1,5 +1,4 @@
-
-name: ALSPOTIFY @aizxstechu
+name: Alyz PROJECT
 
 on:
   workflow_dispatch:
@@ -34,6 +33,7 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
+          cache: gradle
 
       - name: Setup Flutter Stable
         uses: subosito/flutter-action@v2
@@ -52,13 +52,14 @@ jobs:
           TOTAL_CHUNKS: ${{ inputs.total_chunks }}
         run: |
           set -e
-          mkdir -p /tmp/alspotify/project
+          mkdir -p /tmp/ifah/project
 
           python3 - <<'PY'
           import os
           import re
           import sys
           import glob
+          import shutil
 
           upload = os.environ.get("UPLOAD_DIR", "").strip()
           build_id = os.environ.get("BUILD_ID", "").strip()
@@ -73,18 +74,26 @@ jobs:
               ])
 
           if build_id:
-              candidates.extend(glob.glob(f"**/*{build_id}*", recursive=True))
+              candidates.extend(
+                  glob.glob(f"**/*{build_id}*", recursive=True)
+              )
 
           folder = next(
-              (os.path.abspath(p) for p in candidates if os.path.isdir(p)),
+              (os.path.abspath(p) for p in candidates
+               if os.path.isdir(p)),
               None
           )
 
           def natural_key(path):
               return [
                   int(x) if x.isdigit() else x.lower()
-                  for x in re.split(r"(\d+)", os.path.basename(path))
+                  for x in re.split(
+                      r"(\d+)",
+                      os.path.basename(path)
+                  )
               ]
+
+          output = "/tmp/ifah/project.zip"
 
           if folder:
               files = [
@@ -93,6 +102,7 @@ jobs:
                   if os.path.isfile(os.path.join(folder, f))
                   and not f.startswith(".")
               ]
+
               files.sort(key=natural_key)
 
               if expected:
@@ -105,47 +115,42 @@ jobs:
               if not files:
                   sys.exit("Folder upload kosong.")
 
-              output = "/tmp/alspotify/project.zip"
-
               with open(output, "wb") as target:
                   for path in files:
                       print("Menggabungkan:", os.path.basename(path))
                       with open(path, "rb") as source:
-                          while True:
-                              block = source.read(1024 * 1024)
-                              if not block:
-                                  break
-                              target.write(block)
-
+                          shutil.copyfileobj(
+                              source,
+                              target,
+                              1024 * 1024
+                          )
           else:
               zips = glob.glob("**/*.zip", recursive=True)
+
               zips = [
                   p for p in zips
-                  if ".git/" not in p and "node_modules/" not in p
+                  if ".git/" not in p
+                  and "node_modules/" not in p
               ]
 
               if not zips:
                   sys.exit("ZIP proyek tidak ditemukan.")
 
               zips.sort(key=natural_key)
-              import shutil
-              shutil.copyfile(
-                  zips[0],
-                  "/tmp/alspotify/project.zip"
-              )
+              shutil.copyfile(zips[0], output)
 
           print("ZIP siap diekstrak.")
           PY
 
-          unzip -t /tmp/alspotify/project.zip
-          unzip -oq /tmp/alspotify/project.zip -d /tmp/alspotify/project
+          unzip -t /tmp/ifah/project.zip
+          unzip -oq /tmp/ifah/project.zip -d /tmp/ifah/project
 
       - name: Locate Flutter Project
         shell: bash
         run: |
           set -e
 
-          PROJECT=$(find /tmp/alspotify/project \
+          PROJECT=$(find /tmp/ifah/project \
             -name pubspec.yaml \
             -not -path '*/.dart_tool/*' \
             -print -quit | xargs -r dirname)
@@ -158,41 +163,28 @@ jobs:
           echo "PROJECT_DIR=$PROJECT" >> "$GITHUB_ENV"
           echo "Project ditemukan: $PROJECT"
 
-      - name: Analyze Project Structure
-        run: |
-          cd "$PROJECT_DIR"
-
-          echo "===== PUBSPEC ====="
-          cat pubspec.yaml
-
-          echo "===== DART FILES ====="
-          find lib -type f -name '*.dart'
-
-          echo "===== ANDROID FILES ====="
-          find android -maxdepth 4 -type f | sort
-
-      - name: Generate Missing Android Files
+      - name: Verify Kotlin Gradle Project
         shell: bash
         run: |
-          set -e
           cd "$PROJECT_DIR"
 
-          flutter create \
-            --platforms=android \
-            --project-name alspotify \
-            .
+          test -f pubspec.yaml
+          test -f android/app/build.gradle.kts
+          test -f android/settings.gradle.kts
+          test -f android/build.gradle.kts
+          test -f android/gradlew
+          test -f android/gradle/wrapper/gradle-wrapper.jar
 
-          if [ ! -f android/gradlew ]; then
-            echo "Gradle wrapper gagal dibuat."
-            exit 1
-          fi
+          echo "===== APP GRADLE KTS ====="
+          cat android/app/build.gradle.kts
 
-          if [ ! -f android/gradle/wrapper/gradle-wrapper.jar ]; then
-            echo "Gradle wrapper JAR tidak ditemukan."
-            exit 1
-          fi
+          echo "===== SETTINGS GRADLE KTS ====="
+          cat android/settings.gradle.kts
 
-          chmod +x android/gradlew
+          echo "===== GRADLE WRAPPER ====="
+          cat android/gradle/wrapper/gradle-wrapper.properties
+
+          echo "Kotlin DSL project terverifikasi."
 
       - name: Configure Android SDK
         shell: bash
@@ -203,13 +195,18 @@ jobs:
           FLUTTER_ROOT=$(dirname "$(dirname "$FLUTTER_BIN")")
 
           printf 'flutter.sdk=%s\nsdk.dir=%s\n' \
-            "$FLUTTER_ROOT" "$ANDROID_HOME" > local.properties
+            "$FLUTTER_ROOT" "$ANDROID_HOME" \
+            > local.properties
+
+          chmod +x gradlew
 
           cat local.properties
 
       - name: Get Flutter Dependencies
+        shell: bash
         run: |
           cd "$PROJECT_DIR"
+
           flutter clean
           flutter pub get
 
@@ -218,6 +215,7 @@ jobs:
         continue-on-error: true
         run: |
           cd "$PROJECT_DIR"
+
           mkdir -p build_reports
 
           flutter analyze --no-pub \
@@ -225,44 +223,7 @@ jobs:
 
           cat build_reports/flutter-analyze.txt
 
-      - name: Check Missing Package Imports
-        shell: bash
-        run: |
-          cd "$PROJECT_DIR"
-
-          python3 - <<'PY'
-          import re
-          from pathlib import Path
-
-          pubspec = Path("pubspec.yaml").read_text()
-          declared = set(re.findall(
-              r"^\s{2}([a-zA-Z0-9_]+):",
-              pubspec,
-              re.M
-          ))
-          declared.add("flutter")
-
-          missing = []
-
-          for path in Path("lib").rglob("*.dart"):
-              text = path.read_text(errors="ignore")
-              for package in re.findall(
-                  r"package:([a-zA-Z0-9_]+)/",
-                  text
-              ):
-                  if package not in declared:
-                      missing.append((str(path), package))
-
-          if missing:
-              print("Import package yang belum terdaftar:")
-              for path, package in missing:
-                  print(f"{path}: {package}")
-              print("Periksa dependency sebelum build.")
-          else:
-              print("Semua import package terdaftar.")
-          PY
-
-      - name: Configure Automatic Release Signing
+      - name: Verify Release Configuration
         shell: bash
         run: |
           cd "$PROJECT_DIR"
@@ -270,60 +231,44 @@ jobs:
           python3 - <<'PY'
           from pathlib import Path
 
-          path = Path("android/app/build.gradle")
-          if not path.exists():
-              raise SystemExit("build.gradle tidak ditemukan.")
-
+          path = Path("android/app/build.gradle.kts")
           text = path.read_text()
 
-          start = text.find("buildTypes")
-          if start < 0:
+          if "buildTypes" not in text:
               raise SystemExit("buildTypes tidak ditemukan.")
 
-          opening = text.find("{", start)
-          depth = 0
-          closing = -1
+          if "signingConfigs.getByName(\"debug\")" not in text:
+              raise SystemExit(
+                  "Release signing debug belum dikonfigurasi."
+              )
 
-          for i in range(opening, len(text)):
-              if text[i] == "{":
-                  depth += 1
-              elif text[i] == "}":
-                  depth -= 1
-                  if depth == 0:
-                      closing = i + 1
-                      break
+          if "id(\"dev.flutter.flutter-gradle-plugin\")" not in text:
+              raise SystemExit(
+                  "Flutter Gradle Plugin tidak ditemukan."
+              )
 
-          if closing < 0:
-              raise SystemExit("Blok buildTypes tidak valid.")
-
-          replacement = """buildTypes {
-              release {
-                  signingConfig signingConfigs.debug
-                  minifyEnabled false
-                  shrinkResources false
-              }
-          }"""
-
-          text = text[:start] + replacement + text[closing:]
-          path.write_text(text)
-
-          print("Release signing dikonfigurasi otomatis.")
+          print("Release configuration valid.")
+          print("Kotlin DSL terdeteksi.")
           PY
 
-          grep -A 8 "buildTypes" android/app/build.gradle
-
       - name: Verify Gradle Wrapper
+        shell: bash
         run: |
           cd "$PROJECT_DIR/android"
+
           chmod +x gradlew
           ./gradlew --version
 
       - name: Build Release APK
+        shell: bash
         run: |
           cd "$PROJECT_DIR"
-          flutter build apk --release --no-pub
 
-      - name: Verify APK Signature
+          flutter build apk \
+            --release \
+            --no-pub
+
+      - name: Verify APK
         shell: bash
         run: |
           set -e
@@ -333,7 +278,8 @@ jobs:
           test -s "$APK"
 
           APKSIGNER=$(find "$ANDROID_HOME/build-tools" \
-            -name apksigner -type f | sort -V | tail -n 1)
+            -name apksigner \
+            -type f | sort -V | tail -n 1)
 
           if [ -z "$APKSIGNER" ]; then
             echo "apksigner tidak ditemukan."
@@ -359,7 +305,7 @@ jobs:
             REPORT="$PROJECT_DIR/build_reports/flutter-analyze.txt"
 
             if [ -f "$APK" ]; then
-              cp "$APK" output/ALSPOTIFY-LIQUID-GLASS-RELEASE.apk
+              cp "$APK" output/IFAH-PROJECT-RELEASE.apk
             fi
 
             if [ -f "$REPORT" ]; then
@@ -371,7 +317,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: ALSPOTIFY-LIQUID-GLASS-2026
+          name: IFAH-PROJECT-RELEASE
           path: output/
           if-no-files-found: warn
           retention-days: 14
