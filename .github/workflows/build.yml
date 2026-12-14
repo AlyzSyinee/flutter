@@ -27,26 +27,33 @@ jobs:
     timeout-minutes: 60
 
     steps:
+      # Checkout repository
       - name: Checkout
         uses: actions/checkout@v4
 
+      # Setup Java
       - name: Setup Java
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
 
+      # Setup Flutter
       - name: Setup Flutter
         uses: subosito/flutter-action@v2
         with:
           flutter-version: '3.50.0'
+          channel: stable
           cache: true
 
+      # Show environment versions
       - name: Show Versions
         run: |
           flutter --version
           java -version
+          flutter doctor -v
 
+      # Reassemble uploaded ZIP chunks
       - name: Reassemble ZIP
         shell: bash
         env:
@@ -54,24 +61,33 @@ jobs:
           TOTAL_CHUNKS: ${{ inputs.total_chunks }}
         run: |
           set -euo pipefail
+
           mkdir -p source
           : > source/upload.zip
 
           for ((i=0; i<TOTAL_CHUNKS; i++)); do
             printf -v part 'part-%04d.bin' "$i"
-            test -f "$UPLOAD_DIR/$part"
+
+            if [ ! -f "$UPLOAD_DIR/$part" ]; then
+              echo "::error::Missing chunk: $part"
+              exit 1
+            fi
+
             cat "$UPLOAD_DIR/$part" >> source/upload.zip
           done
 
           unzip -tq source/upload.zip
+
           mkdir -p source/project
           unzip -q source/upload.zip -d source/project
 
+      # Locate Flutter project
       - name: Locate Flutter Project
         id: project
         shell: bash
         run: |
           set -euo pipefail
+
           PUBSPEC="$(find source/project -name pubspec.yaml -type f -print -quit)"
 
           if [ -z "$PUBSPEC" ]; then
@@ -79,29 +95,91 @@ jobs:
             exit 1
           fi
 
-          echo "dir=$(dirname "$PUBSPEC")" >> "$GITHUB_OUTPUT"
+          PROJECT_DIR="$(dirname "$PUBSPEC")"
 
+          echo "dir=$PROJECT_DIR" >> "$GITHUB_OUTPUT"
+
+          echo "Flutter project found: $PROJECT_DIR"
+
+      # Verify Android configuration
       - name: Verify Android Configuration
         working-directory: ${{ steps.project.outputs.dir }}
+        shell: bash
         run: |
+          set -euo pipefail
+
           echo "===== GRADLE WRAPPER ====="
           cat android/gradle/wrapper/gradle-wrapper.properties
 
+          echo ""
           echo "===== SETTINGS GRADLE ====="
-          cat android/settings.gradle.kts 2>/dev/null || cat android/settings.gradle
 
+          if [ -f android/settings.gradle.kts ]; then
+            cat android/settings.gradle.kts
+          elif [ -f android/settings.gradle ]; then
+            cat android/settings.gradle
+          else
+            echo "::error::settings.gradle not found"
+            exit 1
+          fi
+
+          echo ""
+          echo "===== APP BUILD GRADLE ====="
+
+          if [ -f android/app/build.gradle.kts ]; then
+            cat android/app/build.gradle.kts
+          elif [ -f android/app/build.gradle ]; then
+            cat android/app/build.gradle
+          fi
+
+      # Verify actual Gradle runtime
+      - name: Verify Gradle Runtime
+        working-directory: ${{ steps.project.outputs.dir }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          chmod +x android/gradlew
+
+          cd android
+
+          ./gradlew --version
+
+      # Clean Flutter project
       - name: Flutter Clean
         working-directory: ${{ steps.project.outputs.dir }}
         run: flutter clean
 
+      # Resolve dependencies
       - name: Flutter Pub Get
         working-directory: ${{ steps.project.outputs.dir }}
         run: flutter pub get
 
+      # Build release APK
       - name: Build APK
         working-directory: ${{ steps.project.outputs.dir }}
-        run: flutter build apk --release
+        run: |
+          flutter build apk --release --verbose
 
+      # Verify APK
+      - name: Verify APK
+        working-directory: ${{ steps.project.outputs.dir }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          APK="build/app/outputs/flutter-apk/app-release.apk"
+
+          if [ ! -f "$APK" ]; then
+            echo "::error::APK not found"
+            exit 1
+          fi
+
+          ls -lh "$APK"
+
+          echo "APK BUILD SUCCESSFUL"
+
+      # Upload APK artifact
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
