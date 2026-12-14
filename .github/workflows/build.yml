@@ -27,33 +27,26 @@ jobs:
     timeout-minutes: 60
 
     steps:
-      # Checkout repository
       - name: Checkout
         uses: actions/checkout@v4
 
-      # Setup Java
       - name: Setup Java
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
 
-      # Setup Flutter
       - name: Setup Flutter
         uses: subosito/flutter-action@v2
         with:
-          flutter-version: '3.50.0'
-          channel: stable
+          flutter-version: '3.35.7'
           cache: true
 
-      # Show environment versions
       - name: Show Versions
         run: |
           flutter --version
           java -version
-          flutter doctor -v
 
-      # Reassemble uploaded ZIP chunks
       - name: Reassemble ZIP
         shell: bash
         env:
@@ -61,33 +54,24 @@ jobs:
           TOTAL_CHUNKS: ${{ inputs.total_chunks }}
         run: |
           set -euo pipefail
-
           mkdir -p source
           : > source/upload.zip
 
           for ((i=0; i<TOTAL_CHUNKS; i++)); do
             printf -v part 'part-%04d.bin' "$i"
-
-            if [ ! -f "$UPLOAD_DIR/$part" ]; then
-              echo "::error::Missing chunk: $part"
-              exit 1
-            fi
-
+            test -f "$UPLOAD_DIR/$part"
             cat "$UPLOAD_DIR/$part" >> source/upload.zip
           done
 
           unzip -tq source/upload.zip
-
           mkdir -p source/project
           unzip -q source/upload.zip -d source/project
 
-      # Locate Flutter project
       - name: Locate Flutter Project
         id: project
         shell: bash
         run: |
           set -euo pipefail
-
           PUBSPEC="$(find source/project -name pubspec.yaml -type f -print -quit)"
 
           if [ -z "$PUBSPEC" ]; then
@@ -95,91 +79,56 @@ jobs:
             exit 1
           fi
 
-          PROJECT_DIR="$(dirname "$PUBSPEC")"
+          echo "dir=$(dirname "$PUBSPEC")" >> "$GITHUB_OUTPUT"
 
-          echo "dir=$PROJECT_DIR" >> "$GITHUB_OUTPUT"
-
-          echo "Flutter project found: $PROJECT_DIR"
-
-      # Verify Android configuration
-      - name: Verify Android Configuration
+      - name: Restore Original Gradle Configuration
         working-directory: ${{ steps.project.outputs.dir }}
         shell: bash
         run: |
           set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
 
-          echo "===== GRADLE WRAPPER ====="
-          cat android/gradle/wrapper/gradle-wrapper.properties
+          wrapper = Path("android/gradle/wrapper/gradle-wrapper.properties")
+          if wrapper.exists():
+              s = wrapper.read_text()
+              s = re.sub(
+                  r"(?m)^distributionUrl=.*$",
+                  "distributionUrl=https\\://services.gradle.org/distributions/gradle-8.12-all.zip",
+                  s
+              )
+              wrapper.write_text(s)
 
-          echo ""
-          echo "===== SETTINGS GRADLE ====="
+          for p in [
+              Path("android/settings.gradle"),
+              Path("android/settings.gradle.kts")
+          ]:
+              if p.exists():
+                  s = p.read_text()
+                  s = re.sub(
+                      r'(["\']com\.android\.application["\']\s*version\s*["\'])9\.1\.1(["\'])',
+                      r'\g<1>8.9.1\g<2>',
+                      s
+                  )
+                  s = re.sub(
+                      r'(id\s*\(\s*"com\.android\.application"\s*\)\s*version\s*")9\.1\.1(")',
+                      r'\g<1>8.9.1\g<2>',
+                      s
+                  )
+                  p.write_text(s)
 
-          if [ -f android/settings.gradle.kts ]; then
-            cat android/settings.gradle.kts
-          elif [ -f android/settings.gradle ]; then
-            cat android/settings.gradle
-          else
-            echo "::error::settings.gradle not found"
-            exit 1
-          fi
+          print("Using Gradle 8.12 and AGP 8.9.1 where declared.")
+          PY
 
-          echo ""
-          echo "===== APP BUILD GRADLE ====="
-
-          if [ -f android/app/build.gradle.kts ]; then
-            cat android/app/build.gradle.kts
-          elif [ -f android/app/build.gradle ]; then
-            cat android/app/build.gradle
-          fi
-
-      # Verify actual Gradle runtime
-      - name: Verify Gradle Runtime
-        working-directory: ${{ steps.project.outputs.dir }}
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          chmod +x android/gradlew
-
-          cd android
-
-          ./gradlew --version
-
-      # Clean Flutter project
-      - name: Flutter Clean
-        working-directory: ${{ steps.project.outputs.dir }}
-        run: flutter clean
-
-      # Resolve dependencies
       - name: Flutter Pub Get
         working-directory: ${{ steps.project.outputs.dir }}
         run: flutter pub get
 
-      # Build release APK
       - name: Build APK
         working-directory: ${{ steps.project.outputs.dir }}
-        run: |
-          flutter build apk --release --verbose
+        run: flutter build apk --release
 
-      # Verify APK
-      - name: Verify APK
-        working-directory: ${{ steps.project.outputs.dir }}
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          APK="build/app/outputs/flutter-apk/app-release.apk"
-
-          if [ ! -f "$APK" ]; then
-            echo "::error::APK not found"
-            exit 1
-          fi
-
-          ls -lh "$APK"
-
-          echo "APK BUILD SUCCESSFUL"
-
-      # Upload APK artifact
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
