@@ -39,7 +39,7 @@ jobs:
       - name: Setup Flutter
         uses: subosito/flutter-action@v2
         with:
-          flutter-version: '3.35.7'
+          flutter-version: '3.50.0'
           cache: true
 
       - name: Show Versions
@@ -81,45 +81,18 @@ jobs:
 
           echo "dir=$(dirname "$PUBSPEC")" >> "$GITHUB_OUTPUT"
 
-      - name: Restore Original Gradle Configuration
+      - name: Verify Android Configuration
         working-directory: ${{ steps.project.outputs.dir }}
-        shell: bash
         run: |
-          set -euo pipefail
-          python3 - <<'PY'
-          from pathlib import Path
-          import re
+          echo "===== GRADLE WRAPPER ====="
+          cat android/gradle/wrapper/gradle-wrapper.properties
 
-          wrapper = Path("android/gradle/wrapper/gradle-wrapper.properties")
-          if wrapper.exists():
-              s = wrapper.read_text()
-              s = re.sub(
-                  r"(?m)^distributionUrl=.*$",
-                  "distributionUrl=https\\://services.gradle.org/distributions/gradle-8.12-all.zip",
-                  s
-              )
-              wrapper.write_text(s)
+          echo "===== SETTINGS GRADLE ====="
+          cat android/settings.gradle.kts 2>/dev/null || cat android/settings.gradle
 
-          for p in [
-              Path("android/settings.gradle"),
-              Path("android/settings.gradle.kts")
-          ]:
-              if p.exists():
-                  s = p.read_text()
-                  s = re.sub(
-                      r'(["\']com\.android\.application["\']\s*version\s*["\'])9\.1\.1(["\'])',
-                      r'\g<1>8.9.1\g<2>',
-                      s
-                  )
-                  s = re.sub(
-                      r'(id\s*\(\s*"com\.android\.application"\s*\)\s*version\s*")9\.1\.1(")',
-                      r'\g<1>8.9.1\g<2>',
-                      s
-                  )
-                  p.write_text(s)
-
-          print("Using Gradle 8.12 and AGP 8.9.1 where declared.")
-          PY
+      - name: Flutter Clean
+        working-directory: ${{ steps.project.outputs.dir }}
+        run: flutter clean
 
       - name: Flutter Pub Get
         working-directory: ${{ steps.project.outputs.dir }}
