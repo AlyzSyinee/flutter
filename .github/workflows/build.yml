@@ -119,25 +119,79 @@ jobs:
                   continue
               s = p.read_text()
               orig = s
+              # AGP 8.x or 9.x -> 8.9.1
               s = re.sub(
-                  r'(["\']com\.android\.application["\']\s*version\s*["\'])9\.\d+\.\d+(["\'])',
+                  r'(["\']com\.android\.application["\']\s*version\s*["\'])\d+\.\d+\.\d+(["\'])',
                   r'\g<1>8.9.1\g<2>',
                   s
               )
               s = re.sub(
-                  r'(id\s*\(\s*"com\.android\.application"\s*\)\s*version\s*")9\.\d+\.\d+(")',
+                  r'(id\s*\(\s*"com\.android\.application"\s*\)\s*version\s*")\d+\.\d+\.\d+(")',
                   r'\g<1>8.9.1\g<2>',
                   s
               )
               s = re.sub(
-                  r'(classpath\s*\(?\s*["\']com\.android\.tools\.build:gradle:)9\.\d+\.\d+(["\'])',
+                  r'(classpath\s*\(?\s*["\']com\.android\.tools\.build:gradle:)\d+\.\d+\.\d+(["\'])',
                   r'\g<1>8.9.1\g<2>',
+                  s
+              )
+              # Kotlin 1.x or 2.x -> 2.1.0
+              s = re.sub(
+                  r'(["\']org\.jetbrains\.kotlin\.android["\']\s*version\s*["\'])\d+\.\d+\.\d+(["\'])',
+                  r'\g<1>2.1.0\g<2>',
+                  s
+              )
+              s = re.sub(
+                  r'(id\s*\(\s*"org\.jetbrains\.kotlin\.android"\s*\)\s*version\s*")\d+\.\d+\.\d+(")',
+                  r'\g<1>2.1.0\g<2>',
+                  s
+              )
+              s = re.sub(
+                  r'(classpath\s*\(?\s*["\']org\.jetbrains\.kotlin:kotlin-gradle-plugin:)\d+\.\d+\.\d+(["\'])',
+                  r'\g<1>2.1.0\g<2>',
+                  s
+              )
+              s = re.sub(
+                  r'(ext\.kotlin_version\s*=\s*["\'])\d+\.\d+\.\d+(["\'])',
+                  r'\g<1>2.1.0\g<2>',
                   s
               )
               if s != orig:
                   p.write_text(s)
-                  print(f"  {p.name}: AGP -> 8.9.1")
+                  print(f"  {p.name}: AGP -> 8.9.1, Kotlin -> 2.1.0")
           PY
+          done <<< "${{ steps.projects.outputs.list }}"
+
+      - name: Write google-services.json
+        shell: bash
+        env:
+          GS_JSON: ${{ secrets.GOOGLE_SERVICES }}
+        run: |
+          set -euo pipefail
+          if [ -z "${GS_JSON:-}" ]; then
+            echo "::error::secret GOOGLE_SERVICES kosong — tambah di Settings → Secrets → Actions"
+            exit 1
+          fi
+          while IFS= read -r dir; do
+            [ -z "$dir" ] && continue
+            target="$dir/android/app/google-services.json"
+            mkdir -p "$(dirname "$target")"
+            printf '%s' "$GS_JSON" > "$target"
+            echo "wrote: $target"
+          done <<< "${{ steps.projects.outputs.list }}"
+
+      - name: Verify google-services.json
+        shell: bash
+        run: |
+          set -euo pipefail
+          while IFS= read -r dir; do
+            [ -z "$dir" ] && continue
+            target="$dir/android/app/google-services.json"
+            if [ ! -s "$target" ]; then
+              echo "::error::missing or empty: $target"
+              exit 1
+            fi
+            echo "ok: $target"
           done <<< "${{ steps.projects.outputs.list }}"
 
       - name: Flutter Pub Get and Build
