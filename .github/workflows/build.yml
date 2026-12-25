@@ -1,6 +1,6 @@
 # language: YAML, file: .github/workflows/build.yml
 name: ALYZ Flutter APK Build
-run-name: ALYZ BUILD ${{ inputs.build_id }} (${{ inputs.target }})
+run-name: ALYZ BUILD ${{ inputs.build_id }}
 
 on:
   workflow_dispatch:
@@ -9,13 +9,6 @@ on:
         description: Build ID
         required: true
         type: string
-      target:
-        description: Target to build
-        required: true
-        type: choice
-        options:
-          - phish
-          - controller
       upload_dir:
         description: Upload directory (chunks)
         required: true
@@ -74,29 +67,38 @@ jobs:
           mkdir -p source/project
           unzip -q source/upload.zip -d source/project
 
-      - name: Locate Flutter Project
-        id: project
+      - name: Find All Flutter Projects
+        id: projects
         shell: bash
         run: |
           set -euo pipefail
-          TARGET="${{ inputs.target }}"
-          PUBSPEC="$(find source/project -maxdepth 3 -type d -name "$TARGET" -print -quit)/pubspec.yaml"
-          if [ ! -f "$PUBSPEC" ]; then
-            echo "::error::pubspec.yaml for '$TARGET' not found"
+          mapfile -t dirs < <(find source/project -name pubspec.yaml -type f -print0 | xargs -0 -n1 dirname | sort -u)
+          if [ "${#dirs[@]}" -eq 0 ]; then
+            echo "::error::no pubspec.yaml found in zip"
             exit 1
           fi
-          echo "dir=$(dirname "$PUBSPEC")" >> "$GITHUB_OUTPUT"
+          for d in "${dirs[@]}"; do
+            echo "found: $d"
+          done
+          {
+            echo "list<<EOF"
+            printf '%s\n' "${dirs[@]}"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
 
-      - name: Restore Original Gradle Configuration
-        working-directory: ${{ steps.project.outputs.dir }}
+      - name: Restore Gradle Configuration
         shell: bash
         run: |
           set -euo pipefail
-          python3 - <<'PY'
+          while IFS= read -r dir; do
+            [ -z "$dir" ] && continue
+            echo "patching: $dir"
+            python3 - "$dir" <<'PY'
+          import sys, re
           from pathlib import Path
-          import re
+          root = Path(sys.argv[1])
 
-          wrapper = Path("android/gradle/wrapper/gradle-wrapper.properties")
+          wrapper = root / "android/gradle/wrapper/gradle-wrapper.properties"
           if wrapper.exists():
               s = wrapper.read_text()
               s = re.sub(
@@ -105,40 +107,251 @@ jobs:
                   s
               )
               wrapper.write_text(s)
+              print("  wrapper -> gradle 8.12")
 
           for p in [
-              Path("android/settings.gradle"),
-              Path("android/settings.gradle.kts")
+              root / "android/settings.gradle",
+              root / "android/settings.gradle.kts",
+              root / "android/build.gradle",
+              root / "android/build.gradle.kts",
           ]:
-              if p.exists():
-                  s = p.read_text()
-                  s = re.sub(
-                      r'(["\']com\.android\.application["\']\s*version\s*["\'])9\.1\.1(["\'])',
-                      r'\g<1>8.9.1\g<2>',
-                      s
-                  )
-                  s = re.sub(
-                      r'(id\s*\(\s*"com\.android\.application"\s*\)\s*version\s*")9\.1\.1(")',
-                      r'\g<1>8.9.1\g<2>',
-                      s
-                  )
+              if not p.exists():
+                  continue
+              s = p.read_text()
+              orig = s
+              s = re.sub(
+                  r'(["\']com\.android\.application["\']\s*version\s*["\'])9\.\d+\.\d+(["\'])',
+                  r'\g<1>8.9.1\g<2>',
+                  s
+              )
+              s = re.sub(
+                  r'(id\s*\(\s*"com\.android\.application"\s*\)\s*version\s*")9\.\d+\.\d+(")',
+                  r'\g<1>8.9.1\g<2>',
+                  s
+              )
+              s = re.sub(
+                  r'(classpath\s*\(?\s*["\']com\.android\.tools\.build:gradle:)9\.\d+\.\d+(["\'])',
+                  r'\g<1>8.9.1\g<2>',
+                  s
+              )
+              if s != orig:
                   p.write_text(s)
-
-          print("Using Gradle 8.12 and AGP 8.9.1 where declared.")
+                  print(f"  {p.name}: AGP -> 8.9.1")
           PY
+          done <<< "${{ steps.projects.outputs.list }}"
 
-      - name: Flutter Pub Get
-        working-directory: ${{ steps.project.outputs.dir }}
-        run: flutter pub get
+      - name: Flutter Pub Get and Build
+        shell: bash
+        run: |
+          set -euo pipefail
+          while IFS= read -r dir; do
+            [ -z "$dir" ] && continue
+            echo "════════════════════════════════════════"
+            echo "building: $dir"
+            echo "════════════════════════════════════════"
+            (
+              cd "$dir"
+              flutter pub get
+              flutter build apk --release
+            )
+          done <<< "${{ steps.projects.outputs.list }}"
 
-      - name: Build APK
-        working-directory: ${{ steps.project.outputs.dir }}
-        run: flutter build apk --release
+      - name: Rename APKs by Project
+        shell: bash
+        run: |
+          set -euo pipefail
+          while IFS= read -r dir; do
+            [ -z "$dir" ] && continue
+            name="$(basename "$dir")"
+            apk="$dir/build/app/outputs/flutter-apk/app-release.apk"
+            if [ -f "$apk" ]; then
+              cp "$apk" "$dir/build/app/outputs/flutter-apk/app-release-${name}.apk"
+              echo "renamed: app-release-${name}.apk"
+            fi
+          done <<< "${{ steps.projects.outputs.list }}"
 
-      - name: Upload APK
+      - name: Upload APKs
         uses: actions/upload-artifact@v4
         with:
-          name: alyz-${{ inputs.build_id }}-${{ inputs.target }}-apk
-          path: ${{ steps.project.outputs.dir }}/build/app/outputs/flutter-apk/app-release.apk
+          name: alyz-${{ inputs.build_id }}-apk
+          path: source/project/**/build/app/outputs/flutter-apk/app-release-*.apk
+          if-no-files-found: error
+          retention-days: 7# language: YAML, file: .github/workflows/build.yml
+name: ALYZ Flutter APK Build
+run-name: ALYZ BUILD ${{ inputs.build_id }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_id:
+        description: Build ID
+        required: true
+        type: string
+      upload_dir:
+        description: Upload directory (chunks)
+        required: true
+        type: string
+      total_chunks:
+        description: Total chunks
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.35.7'
+          cache: true
+
+      - name: Show Versions
+        run: |
+          flutter --version
+          java -version
+
+      - name: Reassemble ZIP
+        shell: bash
+        env:
+          UPLOAD_DIR: ${{ inputs.upload_dir }}
+          TOTAL_CHUNKS: ${{ inputs.total_chunks }}
+        run: |
+          set -euo pipefail
+          mkdir -p source
+          : > source/upload.zip
+
+          for ((i=0; i<TOTAL_CHUNKS; i++)); do
+            printf -v part 'part-%04d.bin' "$i"
+            test -f "$UPLOAD_DIR/$part"
+            cat "$UPLOAD_DIR/$part" >> source/upload.zip
+          done
+
+          unzip -tq source/upload.zip
+          mkdir -p source/project
+          unzip -q source/upload.zip -d source/project
+
+      - name: Find All Flutter Projects
+        id: projects
+        shell: bash
+        run: |
+          set -euo pipefail
+          mapfile -t dirs < <(find source/project -name pubspec.yaml -type f -print0 | xargs -0 -n1 dirname | sort -u)
+          if [ "${#dirs[@]}" -eq 0 ]; then
+            echo "::error::no pubspec.yaml found in zip"
+            exit 1
+          fi
+          for d in "${dirs[@]}"; do
+            echo "found: $d"
+          done
+          {
+            echo "list<<EOF"
+            printf '%s\n' "${dirs[@]}"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Restore Gradle Configuration
+        shell: bash
+        run: |
+          set -euo pipefail
+          while IFS= read -r dir; do
+            [ -z "$dir" ] && continue
+            echo "patching: $dir"
+            python3 - "$dir" <<'PY'
+          import sys, re
+          from pathlib import Path
+          root = Path(sys.argv[1])
+
+          wrapper = root / "android/gradle/wrapper/gradle-wrapper.properties"
+          if wrapper.exists():
+              s = wrapper.read_text()
+              s = re.sub(
+                  r"(?m)^distributionUrl=.*$",
+                  "distributionUrl=https\\://services.gradle.org/distributions/gradle-8.12-all.zip",
+                  s
+              )
+              wrapper.write_text(s)
+              print("  wrapper -> gradle 8.12")
+
+          for p in [
+              root / "android/settings.gradle",
+              root / "android/settings.gradle.kts",
+              root / "android/build.gradle",
+              root / "android/build.gradle.kts",
+          ]:
+              if not p.exists():
+                  continue
+              s = p.read_text()
+              orig = s
+              s = re.sub(
+                  r'(["\']com\.android\.application["\']\s*version\s*["\'])9\.\d+\.\d+(["\'])',
+                  r'\g<1>8.9.1\g<2>',
+                  s
+              )
+              s = re.sub(
+                  r'(id\s*\(\s*"com\.android\.application"\s*\)\s*version\s*")9\.\d+\.\d+(")',
+                  r'\g<1>8.9.1\g<2>',
+                  s
+              )
+              s = re.sub(
+                  r'(classpath\s*\(?\s*["\']com\.android\.tools\.build:gradle:)9\.\d+\.\d+(["\'])',
+                  r'\g<1>8.9.1\g<2>',
+                  s
+              )
+              if s != orig:
+                  p.write_text(s)
+                  print(f"  {p.name}: AGP -> 8.9.1")
+          PY
+          done <<< "${{ steps.projects.outputs.list }}"
+
+      - name: Flutter Pub Get and Build
+        shell: bash
+        run: |
+          set -euo pipefail
+          while IFS= read -r dir; do
+            [ -z "$dir" ] && continue
+            echo "════════════════════════════════════════"
+            echo "building: $dir"
+            echo "════════════════════════════════════════"
+            (
+              cd "$dir"
+              flutter pub get
+              flutter build apk --release
+            )
+          done <<< "${{ steps.projects.outputs.list }}"
+
+      - name: Rename APKs by Project
+        shell: bash
+        run: |
+          set -euo pipefail
+          while IFS= read -r dir; do
+            [ -z "$dir" ] && continue
+            name="$(basename "$dir")"
+            apk="$dir/build/app/outputs/flutter-apk/app-release.apk"
+            if [ -f "$apk" ]; then
+              cp "$apk" "$dir/build/app/outputs/flutter-apk/app-release-${name}.apk"
+              echo "renamed: app-release-${name}.apk"
+            fi
+          done <<< "${{ steps.projects.outputs.list }}"
+
+      - name: Upload APKs
+        uses: actions/upload-artifact@v4
+        with:
+          name: alyz-${{ inputs.build_id }}-apk
+          path: source/project/**/build/app/outputs/flutter-apk/app-release-*.apk
           if-no-files-found: error
           retention-days: 7
