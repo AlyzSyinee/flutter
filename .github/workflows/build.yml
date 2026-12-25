@@ -1,6 +1,6 @@
 # language: YAML, file: .github/workflows/build.yml
 name: ALYZ Flutter APK Build
-run-name: ALYZ BUILD ${{ inputs.build_id }}
+run-name: ALYZ BUILD ${{ inputs.build_id }} (${{ inputs.target }})
 
 on:
   workflow_dispatch:
@@ -9,6 +9,13 @@ on:
         description: Build ID
         required: true
         type: string
+      target:
+        description: Target to build
+        required: true
+        type: choice
+        options:
+          - phish
+          - controller
       upload_dir:
         description: Upload directory (chunks)
         required: true
@@ -25,10 +32,6 @@ jobs:
   build:
     runs-on: ubuntu-latest
     timeout-minutes: 60
-    strategy:
-      fail-fast: false
-      matrix:
-        target: [phish, controller]
 
     steps:
       - name: Checkout
@@ -76,7 +79,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          TARGET="${{ matrix.target }}"
+          TARGET="${{ inputs.target }}"
           PUBSPEC="$(find source/project -maxdepth 3 -type d -name "$TARGET" -print -quit)/pubspec.yaml"
           if [ ! -f "$PUBSPEC" ]; then
             echo "::error::pubspec.yaml for '$TARGET' not found"
@@ -135,7 +138,7 @@ jobs:
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: alyz-${{ inputs.build_id }}-${{ matrix.target }}-apk
+          name: alyz-${{ inputs.build_id }}-${{ inputs.target }}-apk
           path: ${{ steps.project.outputs.dir }}/build/app/outputs/flutter-apk/app-release.apk
           if-no-files-found: error
           retention-days: 7
